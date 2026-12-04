@@ -33,6 +33,7 @@ from mitocode.cli.bootstrap import (
     template_roots,
 )
 from mitocode.cli.errors import MitoCodeCliConfigError
+from mitocode.cli.question import CliQuestionAsker
 from mitocode.cli.ui import CliUI
 from mitocode.core.agent.template import (
     AgentTemplate,
@@ -1309,3 +1310,24 @@ async def test_unset_effort_passes_none_in_settings(tmp_path, monkeypatch):
 
     assert result.provider.settings["reasoning_effort"] is None
     assert not any("reasoning_effort" in warning for warning in ui.warnings)
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_installs_the_question_asker(tmp_path, monkeypatch):
+    """The interactive session must be able to answer ``AskUserQuestion``.
+
+    Without this wiring ``ToolContext.asker`` stays ``None`` and the tool tells
+    the model nobody can be asked, so a real question would never reach the
+    user even though the panel exists.
+    """
+    ORDERS.clear()
+    _patch(monkeypatch)
+    ui = _ui()
+
+    result = await bootstrap(_provider_args(tmp_path), ui, CliApprover(ui))
+
+    assert isinstance(result.tool_context.asker, CliQuestionAsker), (
+        "bootstrap must install a CliQuestionAsker on the tool context so the "
+        "AskUserQuestion tool can reach the interactive user instead of "
+        "reporting that no asker is attached"
+    )
