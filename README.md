@@ -41,6 +41,13 @@ to work elsewhere. Type `/help` for the available slash commands and `/exit`
 (or press `Ctrl+D`) to leave. `python -m mitocode` is equivalent, and
 `mitocode --version` / `mitocode --help` work without a terminal.
 
+While a turn runs the agent can ask you up to four multiple-choice questions at
+once (`AskUserQuestion`) instead of guessing. Arrow keys move, `Enter` picks,
+`Space` toggles in a multi-select question, `1`-`9` jump straight to an option
+and `Esc` cancels the batch; every question also offers `Other`, which asks for
+a line of your own text. The answers go back to the model inside the same turn,
+and skipping a question tells it to decide for itself.
+
 ## Sessions
 
 Every conversation is persisted under `<workspace>/.mitocode/sessions/` as one
