@@ -18,6 +18,7 @@ EXPECTED = {
     "Glob",
     "Grep",
     "Bash",
+    "AskUserQuestion",
     "Skill",
     "Agent",
     "ListAgent",
@@ -27,9 +28,11 @@ EXPECTED = {
 }
 
 
-def test_registers_all_twelve_tools():
+def test_registers_all_thirteen_tools():
     manager = ToolManager()
-    assert set(register_builtin_tools(manager)) == EXPECTED
+    names = register_builtin_tools(manager)
+    assert len(names) == 13
+    assert set(names) == EXPECTED
 
 
 def test_every_tool_has_an_agent_doc():
@@ -76,6 +79,23 @@ def test_bash_default_timeout_is_120000_ms():
     )
 
 
+def test_ask_user_question_schema_describes_nested_questions():
+    """The nested TypedDict inputs must survive schema derivation.
+
+    ``questions`` is a list of objects whose own ``options`` is a second list
+    of objects; the model needs both ``required`` lists to know that a question
+    always carries its options and an option always carries its label.
+    """
+    manager = ToolManager()
+    register_builtin_tools(manager)
+    props = manager.get_spec("AskUserQuestion").parameters_schema["properties"]
+    assert props["questions"]["type"] == "array"
+    assert props["questions"]["items"]["required"] == ["options", "question"]
+    assert props["questions"]["items"]["properties"]["options"]["items"][
+        "required"
+    ] == ["label"]
+
+
 def test_registration_is_idempotent():
     manager = ToolManager()
     register_builtin_tools(manager)
@@ -84,11 +104,11 @@ def test_registration_is_idempotent():
     assert manager.tools_map() == before  # second call changes nothing
 
 
-def test_second_call_still_reports_all_twelve_attempted():
+def test_second_call_still_reports_all_thirteen_attempted():
     manager = ToolManager()
     register_builtin_tools(manager)
     assert set(register_builtin_tools(manager)) == EXPECTED
-    assert len(manager.tools_map()) == 12  # no duplicates, no growth
+    assert len(manager.tools_map()) == 13  # no duplicates, no growth
 
 
 def test_registration_refuses_to_clobber_an_existing_registration():

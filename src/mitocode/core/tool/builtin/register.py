@@ -1,4 +1,4 @@
-"""One call that publishes the twelve built-in tools onto a ``ToolManager``.
+"""One call that publishes the thirteen built-in tools onto a ``ToolManager``.
 
 The tool modules in this package each export plain coroutine functions --
 ``read``, ``bash``, ``spawn_agent`` and so on.  None of them knows what name
@@ -19,17 +19,17 @@ tools are published to the registry:
 
 Three behaviours are the point of the function, and each is deliberate.
 
-**Attempt all twelve; return all twelve.**  The returned list holds the
+**Attempt all thirteen; return all thirteen.**  The returned list holds the
 names *attempted*, not the names that landed.  A name skipped because it was
 already taken is still reported, so the caller always sees the full intent,
 and a skip is visible in the log -- never as a silently shrunken list that
-the caller would have to diff against a hard-coded twelve to notice.
+the caller would have to diff against a hard-coded thirteen to notice.
 
 **Refuse to clobber.**  ``ToolManager.register`` overwrites by name
 silently, and the order between user tools and built-ins is not controlled:
 a user tool named ``Read`` registered first must survive, and so must ours
 when the order is reversed.  A name that already has a registration is
-skipped with a warning and the other eleven still land.  Nothing here ever
+skipped with a warning and the other twelve still land.  Nothing here ever
 unregisters or replaces anything.
 
 **Schemas stay annotation-derived.**  ``parameters_schema`` is never passed:
@@ -79,13 +79,14 @@ from mitocode.core.tool.builtin.fs_tools import (
     read,
     write,
 )
+from mitocode.core.tool.builtin.question_tools import ask_user_question
 from mitocode.core.tool.builtin.shell_tools import bash
 from mitocode.core.tool.builtin.skill_tools import use_skill
 from mitocode.core.tool.tool_manager import ToolManager
 
 logger = loguru_logger.bind(name=__name__)
 
-#: The twelve built-in tools in registration order, each as ``(registered
+#: The thirteen built-in tools in registration order, each as ``(registered
 #: name, function, human doc, agent doc, display action, display param)``.
 #: The order is the order the registry publishes them in.  The agent docs are
 #: written for a model that has never seen the workspace: each states what
@@ -197,6 +198,27 @@ _BUILTIN_TOOLS: Tuple[Tuple[str, Callable[..., Any], str, str, str, str], ...] =
         "data for you, not a tool failure.",
         "bash",
         "command",
+    ),
+    (
+        "AskUserQuestion",
+        ask_user_question,
+        "Ask the user 1-4 multiple-choice questions and collect the answers.",
+        "Ask the user up to four multiple-choice questions and return the "
+        "answers in this same turn. Use it when a decision is genuinely the "
+        "user's -- a choice between two reasonable designs, a fact only they "
+        "know, an irreversible action worth confirming -- and guessing wrong "
+        "would waste the work. Each question needs 2-4 options, each a short "
+        "label plus an optional one-line description of what that choice "
+        "means; the interface always adds a free-text 'Other' row, so an open "
+        "question can offer a catch-all option. Set multi_select when more "
+        "than one option may hold. Prefer one batch of up to four questions "
+        "over several calls. Returns one line per question; a question the "
+        "user left alone is marked (skipped). If the user declines, or no "
+        "interactive user is attached, the reply says so -- proceed with your "
+        "best judgement and state the assumption you made instead of asking "
+        "again.",
+        "question.ask",
+        "",
     ),
     (
         "Skill",
@@ -345,14 +367,14 @@ def _resolve_string_annotations(func: Callable[..., Any]) -> None:
 def register_builtin_tools(
     tool_manager: ToolManager, context: Optional[ToolContext] = None
 ) -> list[str]:
-    """Register all twelve built-in tools on *tool_manager* in one call.
+    """Register all thirteen built-in tools on *tool_manager* in one call.
 
     Every built-in in :data:`_BUILTIN_TOOLS` is attempted in order.  A name
     that already has a registration on *tool_manager* is skipped with a
     warning instead of being overwritten -- ``ToolManager.register``
     replaces by name silently, and the order between user tools and
     built-ins is not controlled, so a user tool named ``Read`` must survive
-    a registration that happens after it.  The other eleven are registered
+    a registration that happens after it.  The other twelve are registered
     normally, and no name is ever unregistered or replaced here.
 
     Each tool's JSON Schema is derived from its function signature by the
@@ -376,7 +398,7 @@ def register_builtin_tools(
             creates a default at the first tool call.
 
     Returns:
-        The twelve attempted names in registration order -- including any
+        The thirteen attempted names in registration order -- including any
         skipped because the name was already taken.  The list is therefore
         the caller's record of full intent rather than a report of what
         landed; a skip is visible only in the log.

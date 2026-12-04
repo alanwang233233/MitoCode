@@ -10,7 +10,7 @@ inside each tool body by :func:`current`.
 The context is process-wide rather than per-call, and that is a deliberate
 trade.  Threading it through every tool signature would mean every tool
 declares a first parameter that the model must never be asked to fill, and
-the twelve tools in this package already take their arguments straight from
+the thirteen tools in this package already take their arguments straight from
 the model's function call.  The cost is that the module-level default is
 global mutable state: a test that calls :func:`set_current` must reset it, or
 every later test inherits a context pointing at some other test's temporary
