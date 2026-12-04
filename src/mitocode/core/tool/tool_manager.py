@@ -21,6 +21,8 @@ from typing import (
     Union,
     get_args,
     get_origin,
+    get_type_hints,
+    is_typeddict,
     Literal,
 )
 
@@ -124,14 +126,37 @@ def _annotation_to_schema(annotation: Any) -> Dict[str, Any]:
 
     Args:
         annotation: A Python type annotation (e.g. ``str``, ``int``,
-            ``Optional[str]``, ``List[int]``).  Use ``inspect._empty``
-            to represent an un-annotated parameter.
+            ``Optional[str]``, ``List[int]``).  A ``TypedDict`` expands
+            recursively into an object schema: its keys become properties,
+            its required keys become ``required``, and its docstring becomes
+            the description.  Use ``inspect._empty`` to represent an
+            un-annotated parameter.
 
     Returns:
         A JSON Schema fragment dict describing the annotated type.
     """
     if annotation is inspect._empty:
         return {"type": "string"}
+
+    if is_typeddict(annotation):
+        properties = {
+            name: _annotation_to_schema(field)
+            for name, field in get_type_hints(annotation).items()
+        }
+        schema: Dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": False,
+        }
+        required = sorted(getattr(annotation, "__required_keys__", ()))
+        if required:
+            schema["required"] = required
+        # Read the class's own docstring: inspect.getdoc() would fall back to
+        # dict's documentation through the MRO when the TypedDict declares none.
+        doc = inspect.getdoc(annotation) if annotation.__doc__ else ""
+        if doc:
+            schema["description"] = doc
+        return schema
 
     origin = get_origin(annotation)
     args = get_args(annotation)
