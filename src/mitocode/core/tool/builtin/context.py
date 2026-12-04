@@ -34,6 +34,7 @@ from typing import Any, Optional, TYPE_CHECKING, Tuple
 
 from mitocode.core.tool.builtin.approval import AlwaysAllow, Approver
 from mitocode.core.tool.builtin.background import BackgroundRegistry
+from mitocode.core.tool.builtin.question import QuestionAsker
 
 if TYPE_CHECKING:
     # Imported for type checking only.  The runtime stays on duck typing so
@@ -84,6 +85,14 @@ class ToolContext:
             the shipped permissive policy; a TUI dialog is a drop-in
             replacement.  Constructed per instance rather than shared, so a
             stateful approver added later cannot leak state between contexts.
+        asker: The object an interactive session uses to put questions to the
+            user, or ``None`` when there is no user to ask.  ``None`` means
+            exactly that -- the gap is empty rather than filled by a stand-in
+            that always says it does not know -- and the question tool reports
+            it in prose so the model proceeds on its own judgement instead of
+            mistaking a wiring gap for a user declining to answer.  ``None``
+            keeps a background run, an unwired TUI and a unit test honest
+            about having nobody at the other end.
         orchestrator: Duck-typed handle used to spawn and message sub-agents.
             ``Any`` rather than a concrete class: the built-in tools must not
             import the agent package, which would invert the one-way
@@ -123,6 +132,7 @@ class ToolContext:
     workspace: Optional[Workspace] = None
     tool_manager: Optional[ToolManager] = None
     approver: Approver = field(default_factory=AlwaysAllow)
+    asker: Optional[QuestionAsker] = None
     orchestrator: Any = None
     skills_manager: Any = None
     template_manager: Any = None

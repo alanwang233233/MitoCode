@@ -282,6 +282,11 @@ def test_defaults_are_the_documented_values():
     assert ctx.max_sub_agent_depth == 4
 
 
+def test_context_defaults_to_no_asker():
+    """No interactive user is the default: the gap is empty, not a fake asker."""
+    assert ToolContext().asker is None
+
+
 def test_each_context_gets_its_own_approver():
     """A shared default would let one context's approver state leak sideways."""
     first = ToolContext()
