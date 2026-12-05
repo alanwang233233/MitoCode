@@ -46,6 +46,7 @@ from mitocode.cli.config import (
     resolve_provider_config,
 )
 from mitocode.cli.errors import MitoCodeCliConfigError
+from mitocode.cli.question import CliQuestionAsker
 from mitocode.cli.ui import CliUI
 from mitocode.core.agent.agent_orchestrator import AgentOrchestrator
 from mitocode.core.agent.template import (
@@ -707,7 +708,11 @@ async def bootstrap(
     provider_config = resolve_provider_config(resolution.workspace.path)
 
     tool_manager = ToolManager()
-    tool_context = ToolContext(workspace=resolution.workspace, approver=approver)
+    tool_context = ToolContext(
+        workspace=resolution.workspace,
+        approver=approver,
+        asker=CliQuestionAsker(ui),
+    )
     register_builtin_tools(tool_manager, tool_context)
 
     provider = await _create_provider(provider_config, ui)

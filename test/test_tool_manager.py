@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest.mock as mock
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple, TypedDict
 
 import pytest
 from loguru import logger as loguru_logger
@@ -22,8 +22,28 @@ from mitocode.core.tool.tool_manager import (
     MCP_TOOL_SEPARATOR,
     ToolManager,
     declare_tool,
+    _annotation_to_schema,
     _build_parameters_schema,
 )
+
+
+class _Simple(TypedDict):
+    """A simple payload."""
+
+    name: str
+
+
+class _RequiredPart(TypedDict):
+    name: str
+
+
+class _Partial(_RequiredPart, total=False):
+    note: str
+
+
+class _HoldsList(TypedDict):
+    items: List[_Simple]
+
 
 #: Imports tool_manager in a process where the MCP SDKs cannot be resolved at
 #: all, then drives the MCP entry point, so the one-way
@@ -1402,3 +1422,55 @@ async def test_registered_mcp_tool_cannot_redirect_the_dispatch_with_a_client_ar
     assert calls == [
         ("read", {"_client": "not-a-client"})
     ], "the real client must still receive the call, with _client as a plain argument"
+
+
+def test_typeddict_becomes_an_object_schema():
+    """A TypedDict is a closed object whose required keys come from its declaration."""
+    assert _annotation_to_schema(_Simple) == {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "additionalProperties": False,
+        "description": "A simple payload.",
+    }, "every declared key is a property, and an undeclared one is forbidden"
+
+
+def test_typeddict_optional_keys_are_not_required():
+    """``total=False`` on a subclass makes only its own keys optional."""
+    schema = _annotation_to_schema(_Partial)
+
+    assert schema["required"] == ["name"], "the total base keeps its key required"
+    assert set(schema["properties"]) == {
+        "name",
+        "note",
+    }, "an optional key is still advertised as a property"
+
+
+def test_typeddict_nested_list_of_objects():
+    """A list of TypedDicts recurses into a fully described item schema."""
+    items = _annotation_to_schema(_HoldsList)["properties"]["items"]
+
+    assert items["type"] == "array", "the list annotation stays an array"
+    assert items["items"]["type"] == "object", "its item is the nested TypedDict"
+    assert items["items"]["required"] == ["name"], "the nested required keys survive"
+    assert items["items"]["properties"] == {
+        "name": {"type": "string"}
+    }, "the nested properties survive"
+
+
+def test_typeddict_docstring_becomes_description():
+    """The class docstring documents the object, so the model reads it as schema text."""
+    assert _annotation_to_schema(_Simple)["description"] == "A simple payload."
+
+
+def test_tool_schema_carries_the_nested_object():
+    """The registered tool's schema is derived, not hand-written, down to the nested object."""
+    manager = ToolManager()
+
+    def ask(questions: List[_Simple]):
+        return questions
+
+    manager.register(ask, name="ask")
+
+    parameters = manager.tool_schemas()[0]["function"]["parameters"]
+    assert parameters["properties"]["questions"]["items"]["required"] == ["name"]
