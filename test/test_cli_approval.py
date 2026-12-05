@@ -45,6 +45,7 @@ class _FakeUI:
     Attributes:
         answers: Remaining scripted answers, popped from the front.
         prompt_active: Whether the main prompt is asking for input.
+        terminal_busy: Whether a question panel owns the terminal.
         notes: Everything passed to ``note`` or ``error``, in order.
         messages: Every message passed to ``ask``, in order.
         live: Net spinner state; ``pause_live`` decrements it, ``resume_live``
@@ -54,15 +55,23 @@ class _FakeUI:
         hook: Optional coroutine called as ``hook(ui, message)`` inside ``ask``.
     """
 
-    def __init__(self, answers=(), *, prompt_active: bool = False) -> None:
+    def __init__(
+        self,
+        answers=(),
+        *,
+        prompt_active: bool = False,
+        terminal_busy: bool = False,
+    ) -> None:
         """Store the scripted answers.
 
         Args:
             answers: Values or exceptions returned/raised in order.
             prompt_active: Initial value of the main-prompt flag.
+            terminal_busy: Initial value of the shared terminal flag.
         """
         self.answers = list(answers)
         self.prompt_active = prompt_active
+        self.terminal_busy = terminal_busy
         self.notes: List[str] = []
         self.messages: List[str] = []
         self.live = 0
@@ -212,6 +221,22 @@ async def test_deny_when_user_is_typing():
         "the notice names the action only; the detail may contain a credential "
         "and already appears nowhere else"
     )
+
+
+@pytest.mark.asyncio
+async def test_deny_when_a_question_panel_owns_the_terminal():
+    """An approval arriving during a question batch is refused, not stacked."""
+    ui = _FakeUI([], terminal_busy=True)
+    req = ApprovalRequest("read", "/etc/passwd", "outside")
+
+    decision = await CliApprover(ui).request(req)
+
+    assert decision is ApprovalDecision.DENY
+    assert ui.asks == 0, "no second input surface may open over the panel"
+    assert ui.messages == []
+    assert "question" in ui.notes[0].lower(), "the note names the real reason"
+    assert "typing" not in ui.notes[0].lower(), "the user is not typing here"
+    assert req.detail not in ui.notes[0]
 
 
 @pytest.mark.asyncio

@@ -194,8 +194,20 @@ Question 1/2 · 数据库
 - 批次开始前若 `ui.prompt_active` 为真（用户正在主提示行上打字），
   不抢输入，直接按「取消」返回 `None`，并 `note` 一行。
   `CliUI.ask` 在第一次 `await` 之前就把 `prompt_active` 置真，因此
-  「检查标志」与「进入面板」之间没有让出点，这个标志同时也是审批面板与
-  提问面板之间的互斥——第二个面板看到标志为真会降级，而不是叠加上去。
+  「检查标志」与「进入面板」之间没有让出点；这个标志覆盖的是行式输入
+  （REPL 提示、审批提示、`Other` 的自由文本）。
+- 提问面板是独立的 `prompt_toolkit Application`，从不设置 `prompt_active`，
+  所以它改用 `ui.terminal_busy` 这个共享的终端所有权标志：
+  - `CliQuestionAsker` 在整批开始前 `claim_terminal()`，覆盖所有面板与
+    `Other` 的自由文本追问，在 `finally` 中 `release_terminal()`，取消或
+    外部中断都不会把所有权遗留给下一条输入。
+  - `CliApprover._ask_with_lock_held` 在打开审批提示前检查该标志，为真时
+    拒绝请求并给出「有提问正在进行」的提示，而不是在同一 stdin 上叠第二个
+    提示。这个提示与 `prompt_active` 的「你正在打字」刻意区分。
+  - `CliUI.read_prompt` 先 `wait_for_terminal()` 再开 REPL 提示，等当前批次
+    结束，而不是盖在面板上。
+  - `claim_terminal()` 的检查与置位之间没有 `await`，两个并发界面不可能
+    同时看到一个空闲终端。
 - `Application` 自己不抛 `KeyboardInterrupt`：三个打断键都绑成正常退出，
   取消是返回值而不是异常。仍然在 `dialog.run()` 外面兜一层
   `KeyboardInterrupt` / `EOFError`，因为管道关闭之类的外部中断不该炸掉回合。

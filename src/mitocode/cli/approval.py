@@ -71,6 +71,16 @@ Only the action is interpolated: the detail may carry a credential and the
 notice is printed on a line the user is currently typing on.
 """
 
+QUESTION_NOTICE_TEMPLATE = (
+    "{action} needs permission · denied while a question is open · /agents to inspect"
+)
+"""Notice printed when a request arrives while a question panel owns the terminal.
+
+Kept distinct from :data:`TYPING_NOTICE_TEMPLATE`: "you are typing" would be
+false for a panel that is waiting for arrow keys, and an inaccurate reason is
+worse than no reason when the user has to act on it.
+"""
+
 
 class ApprovalPolicy(str, Enum):
     """How :class:`CliApprover` resolves a request before asking anyone.
@@ -97,6 +107,9 @@ class ApprovalUI(Protocol):
 
     prompt_active: bool
     """Whether the main REPL prompt is currently asking for input."""
+
+    terminal_busy: bool
+    """Whether another input surface (notably a question panel) owns the terminal."""
 
     async def ask(self, message: str) -> str:
         """Ask the user one question.
@@ -280,6 +293,12 @@ class CliApprover:
             self.ui.note(TYPING_NOTICE_TEMPLATE.format(action=req.action))
             _log_decision(req, ApprovalDecision.DENY, "typing")
             return ApprovalDecision.DENY
+        if self.ui.terminal_busy:
+            # A question panel owns the terminal; opening a line prompt here
+            # would put two input surfaces on the same stdin.
+            self.ui.note(QUESTION_NOTICE_TEMPLATE.format(action=req.action))
+            _log_decision(req, ApprovalDecision.DENY, "question")
+            return ApprovalDecision.DENY
 
         decision, answer = await self._prompt(req)
         if decision is ApprovalDecision.ALLOW and answer in ALLOW_ALWAYS_ANSWERS:
@@ -325,6 +344,7 @@ __all__ = [
     "ApprovalUI",
     "CliApprover",
     "PERMISSION_PROMPT",
+    "QUESTION_NOTICE_TEMPLATE",
     "TYPING_NOTICE_TEMPLATE",
     "format_permission_prompt",
 ]

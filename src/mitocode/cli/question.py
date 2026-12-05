@@ -28,6 +28,13 @@ flag is what stops a background question from stealing the main input line:
 ``CliUI.ask`` sets it before its first ``await``, so there is no yield point
 between seeing the flag and opening the panel.  Re-checking inside the lock
 catches the case where the user started typing while the batch was queued.
+
+Why a third, shared flag: ``prompt_active`` only covers line prompts; the
+``Application`` behind this panel never sets it, so an approval or the REPL
+could open a second input surface over a live question panel.  The asker now
+claims ``ui.terminal_busy`` for the whole batch, the approver refuses a request
+while it is held, and ``CliUI.read_prompt`` waits for it to be released.  The
+claim is released in a ``finally`` so no cancellation path can strand it.
 """
 
 from __future__ import annotations
@@ -70,6 +77,9 @@ CANCELLED_NOTICE = "Question cancelled"
 TYPING_NOTICE = "Question cancelled · you are typing · ask again after this turn"
 """Notice printed when a batch arrives while the main prompt is active."""
 
+TERMINAL_BUSY_NOTICE = "Question cancelled · another prompt is open · ask again later"
+"""Notice printed when a batch cannot claim the terminal from another surface."""
+
 
 @dataclass(frozen=True)
 class Draft:
@@ -77,10 +87,12 @@ class Draft:
 
     Attributes:
         labels: Labels of the chosen options, in display order.  Empty when the
-            user skipped the question, or when :attr:`other` is set.
+            user skipped the question.  In a multi-select question this may
+            hold checked options together with :attr:`other` being true.
         other: Whether the user chose the free-text row.  The text itself is
             collected afterwards by the asker, because that happens on the
-            regular prompt line rather than inside the panel.
+            regular prompt line rather than inside the panel.  Selecting it
+            does not discard :attr:`labels`; the asker joins both.
     """
 
     labels: Tuple[str, ...] = ()
@@ -392,6 +404,17 @@ class QuestionUI(Protocol):
     prompt_active: bool
     """Whether the main REPL prompt is currently asking for input."""
 
+    terminal_busy: bool
+    """Whether another input surface currently owns the terminal."""
+
+    def claim_terminal(self) -> bool:
+        """Try to take exclusive ownership of the terminal."""
+        ...
+
+    def release_terminal(self) -> None:
+        """Give up terminal ownership."""
+        ...
+
     async def ask(self, message: str) -> str:
         """Ask the user one line of input.
 
@@ -500,7 +523,13 @@ class CliQuestionAsker:  # pylint: disable=too-few-public-methods
     ) -> Optional[Sequence[str]]:
         """Run the batch while owning the terminal.
 
-        The spinner is paused around the whole batch and resumed in a
+        The terminal is claimed before the first panel and released in a
+        ``finally``, so a cancel or interrupt cannot leave a later approval or
+        the REPL prompt stacked on a surviving panel. The claim covers the
+        whole batch, including the free-text ``Other`` follow-up, so ownership
+        is released exactly once here and never by a nested surface.
+
+        The spinner is paused around the same span and resumed in the same
         ``finally``, so neither a cancel nor an interrupt can leave the turn
         without its progress display.
 
@@ -508,8 +537,12 @@ class CliQuestionAsker:  # pylint: disable=too-few-public-methods
             questions: The questions to ask, in submission order.
 
         Returns:
-            One answer per question, or ``None`` when the batch was cancelled.
+            One answer per question, or ``None`` when the batch was cancelled
+            or another surface already owns the terminal.
         """
+        if not self.ui.claim_terminal():
+            self.ui.note(TERMINAL_BUSY_NOTICE)
+            return None
         self.ui.pause_live()
         try:
             try:
@@ -519,6 +552,7 @@ class CliQuestionAsker:  # pylint: disable=too-few-public-methods
                 return None
         finally:
             self.ui.resume_live()
+            self.ui.release_terminal()
 
     async def _ask_each(self, questions: Sequence[Question]) -> Optional[List[str]]:
         """Show the dialogs and collect one answer per question.
@@ -549,15 +583,15 @@ class CliQuestionAsker:  # pylint: disable=too-few-public-methods
             draft: What the user chose in the panel.
 
         Returns:
-            The free-text answer for ``Other``, the labels joined by ``", "``,
-            or ``""`` when the question was skipped.
+            The labels joined by ``", "``, with non-blank ``Other`` text
+            appended, or ``""`` when the question was skipped.
         """
+        parts = list(draft.labels)
         if draft.other:
             text = await self.ui.ask(format_other_prompt(question))
-            return text if text.strip() else ""
-        if not draft.labels:
-            return ""
-        return ", ".join(draft.labels)
+            if text.strip():
+                parts.append(text)
+        return ", ".join(parts)
 
 
 __all__ = [
@@ -569,6 +603,7 @@ __all__ = [
     "OTHER_LABEL",
     "QuestionDialog",
     "QuestionUI",
+    "TERMINAL_BUSY_NOTICE",
     "TYPING_NOTICE",
     "format_other_prompt",
     "panel_lines",

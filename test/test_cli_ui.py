@@ -7,6 +7,7 @@ correctness only; its frames are never asserted because Rich suppresses live
 output on a non-interactive console.
 """
 
+import asyncio
 import os
 import sys
 from io import StringIO
@@ -183,6 +184,7 @@ def test_constructor_defaults_and_public_attributes(tmp_path):
     ui, _ = _ui(verbose=True, prompt_session=session, history_path=tmp_path / "h")
     assert ui.verbose is True
     assert ui.prompt_active is False
+    assert ui.terminal_busy is False
     assert isinstance(ui.stream, StreamingRenderer)
     assert ui._history_path == tmp_path / "h"
 
@@ -196,6 +198,40 @@ async def test_ask_tracks_prompt_active_and_propagates_eof():
     with pytest.raises(EOFError):
         await ui.read_prompt()
     assert ui.prompt_active is False
+
+
+@pytest.mark.asyncio
+async def test_terminal_claim_is_exclusive_and_released():
+    """Only one surface can claim; a release wakes waiters."""
+    ui, _ = _ui()
+
+    assert ui.claim_terminal() is True
+    assert ui.terminal_busy is True
+    assert ui.claim_terminal() is False, "a second claim must be refused"
+
+    waiter = asyncio.create_task(ui.wait_for_terminal())
+    await asyncio.sleep(0)
+    assert not waiter.done(), "the waiter must block while the terminal is held"
+
+    ui.release_terminal()
+    await waiter
+    assert ui.terminal_busy is False
+
+
+@pytest.mark.asyncio
+async def test_read_prompt_waits_for_a_held_terminal():
+    """The REPL prompt opens only after the current batch releases terminal."""
+    session = _FakePromptSession(["hello"])
+    ui, _ = _ui(prompt_session=session)
+    ui.claim_terminal()
+
+    reader = asyncio.create_task(ui.read_prompt())
+    await asyncio.sleep(0)
+    assert session.messages == [], "no prompt may open over a held terminal"
+
+    ui.release_terminal()
+    assert await reader == "hello"
+    assert session.messages == [PROMPT_MESSAGE]
 
 
 @pytest.mark.asyncio

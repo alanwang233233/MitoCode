@@ -11,6 +11,13 @@ terminal. Second, input goes through an injected prompt session; ``ask`` and
 ``EOFError``/``KeyboardInterrupt`` reach the caller, because the REPL decides
 whether either means "exit".
 
+:attr:`CliUI.terminal_busy` is the separate, shared ownership flag for *every*
+input surface -- REPL prompt, approval prompt and question panel. The question
+panel is a ``prompt_toolkit`` ``Application`` that bypasses ``ask``, so
+``prompt_active`` alone cannot keep a second surface from opening on top of it.
+Surfaces that cannot wait claim the terminal and are denied when it is held;
+the REPL, which can wait, uses :meth:`CliUI.wait_for_terminal` first.
+
 Spinners are :class:`rich.live.Live` renderables marked transient, so they leave
 no residue once stopped. Rich suppresses live output on a non-interactive
 console, which is why tests only exercise their lifecycle and never assert on
@@ -239,6 +246,9 @@ class CliUI:  # pylint: disable=too-many-instance-attributes
         stream: Renderer for streamed assistant text.
         prompt_active: Whether a prompt is currently asking for input; approval
             requests read this to refuse stealing the input line.
+        terminal_busy: Whether some input surface currently owns the terminal.
+            Distinct from :attr:`prompt_active` so that the question panel,
+            which never opens a line prompt, can still claim exclusive input.
         agent_count: Number of live agents shown in the prompt toolbar.
     """
 
@@ -264,6 +274,9 @@ class CliUI:  # pylint: disable=too-many-instance-attributes
         self.verbose = verbose
         self.stream = StreamingRenderer(console)
         self.prompt_active = False
+        self.terminal_busy = False
+        self._terminal_idle = asyncio.Event()
+        self._terminal_idle.set()
         self.agent_count = 1
         self._prompt_session = prompt_session
         self._history_path = history_path
@@ -641,6 +654,38 @@ class CliUI:  # pylint: disable=too-many-instance-attributes
     # Input
     # ------------------------------------------------------------------
 
+    def claim_terminal(self) -> bool:
+        """Try to take exclusive ownership of the terminal.
+
+        Atomic: the check and the set happen without an ``await``, so two
+        concurrent surfaces cannot both observe a free terminal.  A surface
+        that fails the claim must leave the terminal alone -- deny itself or
+        wait with :meth:`wait_for_terminal` -- rather than opening a second
+        input application over the current one.
+
+        Returns:
+            ``True`` when the terminal was free and is now owned by the
+            caller; ``False`` when another surface already owns it.
+        """
+        if self.terminal_busy:
+            return False
+        self.terminal_busy = True
+        self._terminal_idle.clear()
+        return True
+
+    def release_terminal(self) -> None:
+        """Give up terminal ownership and wake anyone waiting for it."""
+        self.terminal_busy = False
+        self._terminal_idle.set()
+
+    async def wait_for_terminal(self) -> None:
+        """Wait until no other surface owns the terminal.
+
+        Used by the REPL, which cannot deny its own prompt and instead resumes
+        once the current question batch or approval has finished.
+        """
+        await self._terminal_idle.wait()
+
     async def ask(self, message: str) -> str:
         """Ask for one line of input through the prompt session.
 
@@ -664,6 +709,11 @@ class CliUI:  # pylint: disable=too-many-instance-attributes
     async def read_prompt(self) -> str:
         """Read the main REPL prompt.
 
+        Waits for a held question batch to release the terminal instead of
+        opening a second input surface on top of its panel. The line prompt
+        itself is meanwhile guarded by ``prompt_active``, which approval and
+        question requests both check.
+
         Returns:
             The submitted text, exactly as ``prompt_async`` returned it.
 
@@ -671,6 +721,7 @@ class CliUI:  # pylint: disable=too-many-instance-attributes
             EOFError: When the user presses Ctrl+D.
             KeyboardInterrupt: When the user presses Ctrl+C.
         """
+        await self.wait_for_terminal()
         return await self.ask(PROMPT_MESSAGE)
 
     def _prompt(self) -> Any:

@@ -235,25 +235,52 @@ class _FakeUI:
     Attributes:
         answers: Remaining scripted answers, popped from the front.
         prompt_active: Whether the main prompt is asking for input.
+        terminal_busy: Whether some surface owns the terminal.
+        claims: Number of successful ``claim_terminal`` calls.
+        releases: Number of ``release_terminal`` calls.
+        claim_result: Whether ``claim_terminal`` succeeds.
         notes: Everything passed to ``note``, in order.
         messages: Every message passed to ``ask``, in order.
         live: Net spinner state.
         asks: Number of ``ask`` calls.
     """
 
-    def __init__(self, answers=(), *, prompt_active: bool = False) -> None:
+    def __init__(
+        self,
+        answers=(),
+        *,
+        prompt_active: bool = False,
+        claim_result: bool = True,
+    ) -> None:
         """Store the scripted answers.
 
         Args:
             answers: Values or exceptions returned/raised in order.
             prompt_active: Initial value of the main-prompt flag.
+            claim_result: Whether ``claim_terminal`` succeeds.
         """
         self.answers = list(answers)
         self.prompt_active = prompt_active
+        self.terminal_busy = False
+        self.claims = 0
+        self.releases = 0
+        self.claim_result = claim_result
         self.notes: List[str] = []
         self.messages: List[str] = []
         self.live = 0
         self.asks = 0
+
+    def claim_terminal(self) -> bool:
+        """Record a claim attempt and return the scripted result."""
+        self.claims += 1
+        if self.claim_result:
+            self.terminal_busy = True
+        return self.claim_result
+
+    def release_terminal(self) -> None:
+        """Record a release and mark the terminal free."""
+        self.releases += 1
+        self.terminal_busy = False
 
     async def ask(self, message: str) -> str:
         """Record *message* and return the next scripted answer.
@@ -420,6 +447,29 @@ async def test_empty_other_skips():
 
 
 @pytest.mark.asyncio
+async def test_multi_select_keeps_checked_labels_when_other_has_text():
+    """Checked labels survive when Other also supplies free text."""
+    ui = _FakeUI(["我的答案"])
+    script = _DialogScript([Draft(labels=("A", "B"), other=True)])
+
+    answers = await CliQuestionAsker(ui, dialog_factory=script).ask([_question()])
+
+    assert answers == ["A, B, 我的答案"]
+    assert ui.asks == 1
+
+
+@pytest.mark.asyncio
+async def test_multi_select_keeps_checked_labels_when_other_is_blank():
+    """Blank Other text does not discard already-checked labels."""
+    ui = _FakeUI(["  "])
+    script = _DialogScript([Draft(labels=("A",), other=True)])
+
+    answers = await CliQuestionAsker(ui, dialog_factory=script).ask([_question()])
+
+    assert answers == ["A"]
+
+
+@pytest.mark.asyncio
 async def test_cancelled_dialog_cancels_the_batch():
     """One cancelled dialog stops the batch; later questions are not asked."""
     ui = _FakeUI([])
@@ -445,6 +495,52 @@ async def test_typing_does_not_steal_the_input_line():
     assert result is None
     assert script.calls == [], "no panel may open over the input line"
     assert ui.notes, "the refusal has to be explained"
+
+
+@pytest.mark.asyncio
+async def test_batch_claims_and_releases_the_terminal():
+    """A batch owns the terminal from before the first panel until it closes."""
+    ui = _FakeUI([])
+    held_during_panel = []
+
+    async def hook(_dialog):
+        """Observe ownership while the panel is supposedly open."""
+        held_during_panel.append(ui.terminal_busy)
+
+    script = _DialogScript([Draft(labels=("A",))], hook=hook)
+
+    await CliQuestionAsker(ui, dialog_factory=script).ask([_question()])
+
+    assert held_during_panel == [True], "the panel must own the terminal"
+    assert ui.claims == 1
+    assert ui.releases == 1
+    assert ui.terminal_busy is False
+
+
+@pytest.mark.asyncio
+async def test_terminal_is_released_after_a_cancel():
+    """An interrupt must not leave the terminal claimed for the REPL."""
+    ui = _FakeUI([])
+    script = _DialogScript([KeyboardInterrupt()])
+    asker = CliQuestionAsker(ui, dialog_factory=script)
+
+    assert await asker.ask([_question()]) is None
+    assert ui.releases == 1
+    assert ui.terminal_busy is False
+
+
+@pytest.mark.asyncio
+async def test_batch_declined_when_terminal_is_claimed():
+    """A batch cannot claim a terminal held by another surface."""
+    ui = _FakeUI([], claim_result=False)
+    script = _DialogScript([Draft(labels=("A",))])
+
+    result = await CliQuestionAsker(ui, dialog_factory=script).ask([_question()])
+
+    assert result is None
+    assert script.calls == [], "no panel may open over another surface"
+    assert ui.releases == 0, "a failed claim must not release ownership"
+    assert any("prompt" in note for note in ui.notes)
 
 
 @pytest.mark.asyncio
