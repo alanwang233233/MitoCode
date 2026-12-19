@@ -1767,3 +1767,18 @@ async def test_restore_tree_deep_copies_turn_provider_per_session():
     assert sessions[1].provider is not sessions[0].provider, "各会话副本互不相同"
     assert sessions[1].provider.turn == 0, "每个副本的 turn 都应归零"
     assert provider.turn == 5, "深拷贝不应修改调用方的默认 provider"
+
+
+@pytest.mark.asyncio
+async def test_set_system_prompt_updates_only_future_sessions():
+    orchestrator = AgentOrchestrator(
+        default_provider=EchoProvider(), system_prompt="OLD"
+    )
+    existing = await orchestrator.create_session(name="existing")
+
+    orchestrator.set_system_prompt("NEW")
+
+    fresh = await orchestrator.create_session(name="fresh")
+    assert orchestrator.system_prompt == "NEW"
+    assert fresh.system_prompt == "NEW"
+    assert existing.system_prompt == "OLD"

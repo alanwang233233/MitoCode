@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
 
+from mitocode.cli.config import DEFAULT_USER_INVOLVED
+
 if TYPE_CHECKING:
     from mitocode.cli.approval import CliApprover
     from mitocode.cli.args import CliArgs
@@ -116,6 +118,9 @@ class CliState:  # pylint: disable=too-many-instance-attributes
             ``/status``.
         verbose: Whether full tool output is shown; ``/verbose`` toggles this
             together with :attr:`ui`'s flag.
+        user_involved: Effective ultrateam User-Involved level mirrored into
+            the system prompt's ``User-Involved`` line; ``/involved`` updates
+            it.
         session_manager: Owner of the current session's on-disk identity,
             wired by the app after bootstrap; ``None`` in tests and before
             the manager exists.
@@ -141,6 +146,7 @@ class CliState:  # pylint: disable=too-many-instance-attributes
     agents: List[dict] = field(default_factory=list)
     mcp_error: str = ""
     verbose: bool = False
+    user_involved: str = DEFAULT_USER_INVOLVED
     session_manager: Optional["SessionManager"] = None
     pump: Optional["EventPump"] = None
 

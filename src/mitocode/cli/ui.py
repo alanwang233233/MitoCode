@@ -59,6 +59,7 @@ SLASH_COMMANDS: tuple[str, ...] = (
     "status",
     "model",
     "effort",
+    "involved",
     "clear",
     "save",
     "sessions",

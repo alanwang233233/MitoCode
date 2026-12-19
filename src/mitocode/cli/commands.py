@@ -43,7 +43,18 @@ from loguru import logger as loguru_logger
 
 from mitocode.core.agent.agent_state import AgentState
 
-from mitocode.cli.config import KNOWN_REASONING_EFFORTS
+from mitocode.cli.config import (
+    DEFAULT_USER_INVOLVED,
+    KNOWN_REASONING_EFFORTS,
+    USER_INVOLVED_LEVELS,
+    find_user_involved,
+    normalize_user_involved,
+)
+
+from mitocode.core.agent.user_involved import (
+    sync_default_user_involved,
+    sync_session_user_involved,
+)
 from mitocode.cli.demo import DemoPlayer, TerminalKeySource
 from mitocode.cli.sessions import (
     SessionLoadError,
@@ -422,6 +433,7 @@ async def _cmd_status(ctx: CommandContext, args: List[str]) -> CommandResult:
             )
         ),
     )
+    table.add_row("involved", Text(_current_user_involved(state)))
     table.add_row("workspace", Text(_workspace_path(state)))
     table.add_row("messages", Text(str(len(getattr(session, "messages", []) or []))))
     table.add_row("tokens", Text(f"~{state.estimate_tokens()}"))
@@ -494,6 +506,68 @@ async def _cmd_model(ctx: CommandContext, args: List[str]) -> CommandResult:
     return CommandResult()
 
 
+def _apply_user_involved(state: "CliState", level: str) -> None:
+    """Set the CLI's User-Involved level across live prompts and defaults.
+
+    Args:
+        state: Current CLI state.
+        level: Canonical level accepted by ultrateam.
+    """
+    state.user_involved = level
+    orchestrator = state.orchestrator
+
+    ids: List[Any] = []
+    try:
+        for entry in orchestrator.get_tree_snapshot():
+            entry_id = _entry_value(entry, "id")
+            if entry_id is not None:
+                ids.append(entry_id)
+    except Exception:  # pylint: disable=broad-exception-caught
+        loguru_logger.debug("Could not snapshot agent tree for /involved")
+    main_id = getattr(state, "main_id", None)
+    if main_id is not None and main_id not in ids:
+        ids.append(main_id)
+
+    seen = set()
+    for agent_id in ids:
+        if agent_id in seen:
+            continue
+        seen.add(agent_id)
+        try:
+            session = orchestrator.get_session(agent_id)
+        except Exception:  # pylint: disable=broad-exception-caught
+            session = None
+        if session is not None:
+            sync_session_user_involved(session, level)
+
+    sync_default_user_involved(orchestrator, level)
+
+
+def _current_user_involved(state: "CliState") -> str:
+    """Return the effective User-Involved level for display.
+
+    Args:
+        state: Current CLI state.
+
+    Returns:
+        The level named by the main prompt when valid, otherwise the stored
+        state value, defaulting to :data:`DEFAULT_USER_INVOLVED`.
+    """
+    session = None
+    try:
+        session = state.orchestrator.get_session(getattr(state, "main_id", None))
+    except Exception:  # pylint: disable=broad-exception-caught
+        session = None
+    prompt = getattr(session, "system_prompt", "") if session is not None else ""
+    if isinstance(prompt, str) and prompt:
+        prompt_level = find_user_involved(prompt)
+        if prompt_level is not None:
+            return prompt_level
+    return normalize_user_involved(getattr(state, "user_involved", None)) or (
+        DEFAULT_USER_INVOLVED
+    )
+
+
 @command("effort", "/effort [tier]", "Show or set the reasoning effort tier.")
 async def _cmd_effort(ctx: CommandContext, args: List[str]) -> CommandResult:
     """Show or set ``provider.reasoning_effort`` for this session.
@@ -536,6 +610,50 @@ async def _cmd_effort(ctx: CommandContext, args: List[str]) -> CommandResult:
         )
     provider.reasoning_effort = value
     ctx.ui.note(f"Reasoning effort set to {value}.")
+    return CommandResult()
+
+
+@command(
+    "involved", "/involved [level]", "Show or set the ultrateam User-Involved level."
+)
+async def _cmd_involved(ctx: CommandContext, args: List[str]) -> CommandResult:
+    """Show or set the effective ultrateam User-Involved level.
+
+    The level is mirrored into the system prompt's ``User-Involved`` line for
+    the main and child sessions, and into the orchestrator default so future
+    sessions inherit it.  Values are case-insensitive; an invalid value warns
+    and leaves every prompt unchanged.
+
+    Args:
+        ctx: Command context.
+        args: Optional level name.
+
+    Returns:
+        A default result.
+    """
+    state = ctx.state
+    if not args:
+        current = _current_user_involved(state)
+        ctx.ui.console.print(Text(f"  involved: {current}", style="mito.muted"))
+        ctx.ui.console.print(
+            Text(
+                "  levels: "
+                + " ".join(USER_INVOLVED_LEVELS)
+                + f" · default {DEFAULT_USER_INVOLVED} · /involved <level>",
+                style="mito.muted",
+            )
+        )
+        return CommandResult()
+    requested = args[0].strip()
+    level = normalize_user_involved(requested)
+    if level is None:
+        ctx.ui.warn(
+            f"'{requested}' is not a User-Involved level "
+            f"({', '.join(USER_INVOLVED_LEVELS)}); levels unchanged."
+        )
+        return CommandResult()
+    _apply_user_involved(state, level)
+    ctx.ui.note(f"User-Involved set to {level}.")
     return CommandResult()
 
 
