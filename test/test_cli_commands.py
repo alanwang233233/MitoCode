@@ -1413,9 +1413,11 @@ def _prompt_session(prompt, blocks=None):
     """Build a fake session carrying a prompt and optional message blocks."""
     session = SimpleNamespace(
         system_prompt=prompt,
-        messages=list(blocks)
-        if blocks is not None
-        else [SimpleNamespace(role="system", message=prompt)],
+        messages=(
+            list(blocks)
+            if blocks is not None
+            else [SimpleNamespace(role="system", message=prompt)]
+        ),
     )
     return session
 

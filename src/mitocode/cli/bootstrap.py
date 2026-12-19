@@ -526,9 +526,7 @@ def build_system_prompt(
     resolved = Path(workspace).resolve()
     prompt = _default_persona(persona, resolved)
     explicit = (
-        normalize_user_involved(user_involved)
-        if user_involved is not None
-        else None
+        normalize_user_involved(user_involved) if user_involved is not None else None
     )
     level = explicit or find_user_involved(prompt) or DEFAULT_USER_INVOLVED
     prompt = with_user_involved(prompt, level)
@@ -680,9 +678,7 @@ def build_template_manager(workspace: Workspace) -> AgentTemplateManager:
     return AgentTemplateManager(list(template_roots(workspace)))
 
 
-def _sync_restored_user_involved(
-    orchestrator: AgentOrchestrator, session: Any
-) -> None:
+def _sync_restored_user_involved(orchestrator: AgentOrchestrator, session: Any) -> None:
     """Carry a restored session's User-Involved level into the default prompt.
 
     A restored main session may have been saved under a higher or lower level

@@ -2082,9 +2082,7 @@ async def test_switch_to_syncs_involved_level_to_state_and_default(tmp_path):
     state.main_id = main.agent_id
     await manager.start_new_session(main)
     record = _switch_record(workspace=str(tmp_path))
-    record["agents"][0]["system_prompt"] = (
-        "Restored.\nUser-Involved: High\n"
-    )
+    record["agents"][0]["system_prompt"] = "Restored.\nUser-Involved: High\n"
 
     assert await manager.switch_to(record) is True
 

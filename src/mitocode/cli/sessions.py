@@ -1245,9 +1245,7 @@ class SessionManager:
                 return False
             self._state.main_id = main_agent_id
             restored_main = sessions.get(main_agent_id)
-            level = read_user_involved(
-                getattr(restored_main, "system_prompt", "")
-            )
+            level = read_user_involved(getattr(restored_main, "system_prompt", ""))
             self._state.user_involved = level
             sync_default_user_involved(self._orchestrator, level)
             self._adopt_record_locked(record)

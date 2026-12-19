@@ -1377,9 +1377,7 @@ async def test_bootstrap_restore_syncs_restored_involved_level_to_default(
     ORDERS.clear()
     orchestrator = _patch_restore(monkeypatch)
     record = _restore_record()
-    record["agents"][0]["system_prompt"] = (
-        "Restored persona.\nUser-Involved: High\n"
-    )
+    record["agents"][0]["system_prompt"] = "Restored persona.\nUser-Involved: High\n"
     ui = _ui()
 
     result = await bootstrap(
