@@ -36,6 +36,14 @@ from rich.text import Text
 
 from mitocode import MITOCODE_CONFIG_PATH
 from mitocode.cli.errors import MitoCodeCliConfigError
+from mitocode.core.agent.user_involved import (
+    DEFAULT_USER_INVOLVED,
+    USER_INVOLVED_LEVELS,
+    find_user_involved,
+    normalize_user_involved,
+    read_user_involved,
+    with_user_involved,
+)
 from mitocode.core.config import ConfigManager
 from mitocode.core.exception.mitocode_exception import MitoCodeConfigNotFoundError
 
@@ -573,11 +581,17 @@ def _reasoning_field(data: Mapping[str, object], path: Path) -> Optional[str]:
 
 __all__ = [
     "DEFAULT_TIMEOUT",
+    "DEFAULT_USER_INVOLVED",
     "KNOWN_REASONING_EFFORTS",
     "ProviderConfig",
     "SECRET_RELATIVE_PATH",
+    "USER_INVOLVED_LEVELS",
     "ask_provider_settings",
+    "find_user_involved",
+    "normalize_user_involved",
+    "read_user_involved",
     "resolve_provider_config",
     "secret_path",
+    "with_user_involved",
     "write_secret_file",
 ]

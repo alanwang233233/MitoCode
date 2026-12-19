@@ -27,6 +27,12 @@ from rich.table import Table
 from rich.text import Text
 
 # noinspection PyProtectedMember
+from mitocode.core.agent.user_involved import (
+    read_user_involved,
+    sync_default_user_involved,
+)
+
+# noinspection PyProtectedMember
 from mitocode.core.agent.agent_session import (
     _PlainTextMessageBlock,
     _ToolCallMessageBlock,
@@ -1238,6 +1244,10 @@ class SessionManager:
                 await self._drain_pump()
                 return False
             self._state.main_id = main_agent_id
+            restored_main = sessions.get(main_agent_id)
+            level = read_user_involved(getattr(restored_main, "system_prompt", ""))
+            self._state.user_involved = level
+            sync_default_user_involved(self._orchestrator, level)
             self._adopt_record_locked(record)
             self._reset_counters_locked()
             await self._drain_pump()

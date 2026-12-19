@@ -506,3 +506,8 @@ def _tool_line() -> Text:
 def test_slash_commands_include_effort():
     """/effort 出现在输入补全命令列表中."""
     assert "effort" in SLASH_COMMANDS
+
+
+def test_slash_commands_include_involved():
+    """/involved 出现在输入补全命令列表中."""
+    assert "involved" in SLASH_COMMANDS

@@ -341,3 +341,25 @@ def test_every_replayed_block_is_marked_as_template_content():
     assert not getattr(
         session.messages[0], "from_template", False
     ), "the session's own persona is not template content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "persona",
+    ["Planner at {workspace}.", "Planner at {workspace}.\nUser-Involved: Low\n"],
+)
+async def test_template_child_inherits_orchestrator_user_involved(persona):
+    """模板替换 system 提示词时仍继承编排器当前的 User-Involved 档位."""
+    orchestrator = AgentOrchestrator(
+        default_provider=ScenarioProvider(),
+        system_prompt="Base.\nUser-Involved: High\n",
+        workspace=Path("/tmp/ws"),
+    )
+
+    session = await orchestrator.create_session(
+        name="child", template=_template([_text("system", persona)])
+    )
+
+    assert "User-Involved: High" in session.system_prompt
+    assert "User-Involved: Low" not in session.system_prompt
+    assert session.messages[0].message == session.system_prompt
