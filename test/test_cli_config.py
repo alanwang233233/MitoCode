@@ -20,11 +20,17 @@ from mitocode.cli.theme import MITOCODE_THEME
 
 from mitocode.cli.config import (
     DEFAULT_TIMEOUT,
+    DEFAULT_USER_INVOLVED,
     KNOWN_REASONING_EFFORTS,
+    USER_INVOLVED_LEVELS,
     ProviderConfig,
     ask_provider_settings,
+    find_user_involved,
+    normalize_user_involved,
+    read_user_involved,
     resolve_provider_config,
     secret_path,
+    with_user_involved,
     write_secret_file,
 )
 from mitocode.cli.errors import MitoCodeCliConfigError
@@ -517,3 +523,108 @@ def test_project_provider_config_wins_over_the_global_copy(tmp_path):
     cfg = resolve_provider_config(tmp_path, global_dir=global_dir)
 
     assert cfg.api_key == "project-key"
+
+
+# ---------------------------------------------------------------------------
+# ultrateam User-Involved levels
+# ---------------------------------------------------------------------------
+
+
+def test_user_involved_levels_and_default_match_ultrateam():
+    assert USER_INVOLVED_LEVELS == (
+        "Sleep",
+        "None",
+        "Low",
+        "Medium",
+        "High",
+        "All",
+    )
+    assert DEFAULT_USER_INVOLVED == "Low"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Sleep", "Sleep"),
+        ("sleep", "Sleep"),
+        ("  NONE ", "None"),
+        ("low", "Low"),
+        ("MeDiUm", "Medium"),
+        ("HIGH", "High"),
+        ("all", "All"),
+    ],
+)
+def test_normalize_user_involved_accepts_any_case(raw, expected):
+    assert normalize_user_involved(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "default", "ultra", None, 3])
+def test_normalize_user_involved_rejects_unknown_values(raw):
+    assert normalize_user_involved(raw) is None
+
+
+def test_read_user_involved_defaults_to_low_when_absent_or_invalid():
+    assert read_user_involved("") == "Low"
+    assert read_user_involved("You are an agent.\n") == "Low"
+    assert read_user_involved("User-Involved: Bogus\n") == "Low"
+    assert read_user_involved("User-Involved:\n") == "Low"
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("User-Involved: High", "High"),
+        ("user-involved: none", "None"),
+        ("  USER-INVOLVED :  medium  ", "Medium"),
+        ("User-Involved: all", "All"),
+    ],
+)
+def test_read_user_involved_reads_canonical_level(line, expected):
+    assert read_user_involved(f"Preamble.\n{line}\nTail.\n") == expected
+    assert find_user_involved(f"Preamble.\n{line}\nTail.\n") == expected
+
+
+def test_find_user_involved_returns_none_when_missing_or_invalid():
+    assert find_user_involved("Preamble.\n") is None
+    assert find_user_involved("User-Involved: nope\n") is None
+
+
+def test_with_user_involved_replaces_existing_line_in_place():
+    prompt = "Preamble.\n\nUser-Involved: low\n\nTail.\n"
+
+    updated = with_user_involved(prompt, "hIgH")
+
+    assert updated == "Preamble.\n\nUser-Involved: High\n\nTail.\n"
+
+
+def test_with_user_involved_appends_line_when_absent():
+    assert with_user_involved("Preamble.\n", "Medium") == (
+        "Preamble.\nUser-Involved: Medium\n"
+    )
+    assert with_user_involved("Preamble.", "Medium") == (
+        "Preamble.\nUser-Involved: Medium\n"
+    )
+    assert with_user_involved("", "Sleep") == "User-Involved: Sleep\n"
+
+
+def test_with_user_involved_drops_duplicate_lines():
+    prompt = "User-Involved: Low\nBody.\nuser-involved: High\n"
+
+    updated = with_user_involved(prompt, "All")
+
+    assert updated == "User-Involved: All\nBody.\n"
+    assert updated.lower().count("user-involved:") == 1
+
+
+def test_with_user_involved_unrecognized_level_falls_back_to_low():
+    assert with_user_involved("User-Involved: High\n", "bogus") == (
+        "User-Involved: Low\n"
+    )
+
+
+def test_with_user_involved_preserves_crlf_when_appending():
+    prompt = "Line one.\r\nLine two.\r\n"
+
+    updated = with_user_involved(prompt, "High")
+
+    assert updated == "Line one.\r\nLine two.\r\nUser-Involved: High\r\n"

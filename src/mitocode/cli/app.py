@@ -66,6 +66,7 @@ from mitocode.cli.args import CliArgs, parse_args, render_help, version_string
 from mitocode.cli.bootstrap import Bootstrapped, bootstrap, ensure_workspace
 from mitocode.cli.config import (
     ask_provider_settings,
+    read_user_involved,
     secret_path,
     write_secret_file,
 )
@@ -302,6 +303,9 @@ async def _amain(args: CliArgs, log_path: Any, console: Console) -> int:
             main_id=boot.main_session.agent_id,
             mcp_error=boot.mcp_error,
             verbose=args.verbose,
+            user_involved=read_user_involved(
+                getattr(boot.main_session, "system_prompt", "")
+            ),
         )
         manager = SessionManager(
             store,

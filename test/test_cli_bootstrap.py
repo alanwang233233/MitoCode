@@ -1133,6 +1133,13 @@ class _RestoreOrchestrator:
         self.restore_calls = []
         self.created = []
         self.restore_error = restore_error
+        self._system_prompt = "Orchestrator default."
+        self.set_system_prompt_calls = []
+
+    def set_system_prompt(self, prompt):
+        """Record a default-prompt replacement."""
+        self.set_system_prompt_calls.append(prompt)
+        self._system_prompt = prompt
 
     async def reset_sessions(self):
         """Count one registry reset."""
@@ -1331,3 +1338,71 @@ async def test_bootstrap_installs_the_question_asker(tmp_path, monkeypatch):
         "AskUserQuestion tool can reach the interactive user instead of "
         "reporting that no asker is attached"
     )
+
+
+def test_system_prompt_has_user_involved_line_and_honours_override(tmp_path):
+    """系统提示词默认带有 User-Involved: Low，可按参数替换为其它档位."""
+    prompt = _prompt(tmp_path)
+    assert "User-Involved: Low" in prompt
+
+    prompt_high = build_system_prompt(
+        tmp_path,
+        templates=(_general(),),
+        persona=_general(),
+        user_involved="high",
+    )
+    assert "User-Involved: High" in prompt_high
+    assert "User-Involved: Low" not in prompt_high
+
+    minimal = build_system_prompt(tmp_path)
+    assert "User-Involved: Low" in minimal
+
+
+def test_build_system_prompt_appends_line_to_custom_persona(tmp_path):
+    """自定义 persona 没有该行时追加，不覆盖原有文本."""
+    template = _general("Custom persona at {workspace}.")
+
+    prompt = _prompt(tmp_path, templates=(template,), persona=template)
+
+    assert prompt.startswith("Custom persona at ")
+    assert "User-Involved: Low" in prompt
+    assert prompt.count("User-Involved:") == 1
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_restore_syncs_restored_involved_level_to_default(
+    tmp_path, monkeypatch
+):
+    """恢复的会话带有更高 User-Involved 时，后续新会话的默认提示词也要跟上."""
+    ORDERS.clear()
+    orchestrator = _patch_restore(monkeypatch)
+    record = _restore_record()
+    record["agents"][0]["system_prompt"] = (
+        "Restored persona.\nUser-Involved: High\n"
+    )
+    ui = _ui()
+
+    result = await bootstrap(
+        _provider_args(tmp_path), ui, CliApprover(ui), restore=record
+    )
+
+    assert result.restore_succeeded is True
+    assert orchestrator.set_system_prompt_calls
+    assert "User-Involved: High" in orchestrator._system_prompt
+    assert "User-Involved: Low" not in orchestrator._system_prompt
+
+
+def test_build_system_prompt_keeps_valid_involved_from_persona(tmp_path):
+    """persona 已带合法档位时默认构建不把它强行改成 Low."""
+    template = _general("Custom persona.\nUser-Involved: High\n")
+
+    prompt = _prompt(tmp_path, templates=(template,), persona=template)
+
+    assert "User-Involved: High" in prompt
+    assert "User-Involved: Low" not in prompt
+
+
+def test_packaged_general_template_carries_default_user_involved():
+    path = builtin_templates_dir() / GENERAL_TEMPLATE_NAME / "template.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert "User-Involved: Low" in document["session_autoload"][0]["message"]

@@ -14,6 +14,7 @@ from .agent_session import AgentSession
 from .agent_state import AgentState
 from .template.apply import apply_template
 from .template.template import AgentTemplate
+from .user_involved import find_user_involved, sync_session_user_involved
 from ..bridge.event_adapter import EventBridge
 from ..chat_provider.sample_chat_provider import SampleChatProvider
 from ..chat_provider.scenario_provider import ScenarioProvider
@@ -77,6 +78,37 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         )
         self._bridge = EventBridge(tool_manager)
         self.event_queue: asyncio.Queue = asyncio.Queue()
+
+    @property
+    def system_prompt(self) -> str:
+        """Return the default system prompt seeded into new sessions.
+
+        Returns:
+            The prompt every session created without an explicit override
+            receives.
+        """
+        return self._system_prompt
+
+    @system_prompt.setter
+    def system_prompt(self, value: str) -> None:
+        """Replace the default system prompt for future sessions.
+
+        Existing sessions keep their own copy until updated separately; the
+        CLI's ``/involved`` command updates both the live sessions and this
+        default so ``/clear`` and new child agents inherit the new setting.
+
+        Args:
+            value: New default system prompt text.
+        """
+        self._system_prompt = value or ""
+
+    def set_system_prompt(self, system_prompt: str) -> None:
+        """Replace the default system prompt used for newly created sessions.
+
+        Args:
+            system_prompt: New default system prompt text.
+        """
+        self.system_prompt = system_prompt
 
     # ------------------------------------------------------------------
     # Error reporting
@@ -189,6 +221,9 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         # nothing must be able to observe the session between the two states.
         if template is not None:
             apply_template(session, template, workspace=self._workspace)
+            level = find_user_involved(self._system_prompt)
+            if level is not None:
+                sync_session_user_involved(session, level)
         self._sessions[agent_id] = session
         self._tasks[agent_id] = None
         if parent_id is not None:

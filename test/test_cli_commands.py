@@ -33,6 +33,7 @@ EXPECTED_COMMANDS = {
     "status",
     "model",
     "effort",
+    "involved",
     "clear",
     "save",
     "sessions",
@@ -1401,3 +1402,163 @@ async def test_demo_refuses_to_start_while_work_is_active(tmp_path, monkeypatch)
         "still running"
     )
     assert "could not be stopped" in buffer.getvalue().lower()
+
+
+# ---------------------------------------------------------------------------
+# /involved and the /status involved row
+# ---------------------------------------------------------------------------
+
+
+def _prompt_session(prompt, blocks=None):
+    """Build a fake session carrying a prompt and optional message blocks."""
+    session = SimpleNamespace(
+        system_prompt=prompt,
+        messages=list(blocks)
+        if blocks is not None
+        else [SimpleNamespace(role="system", message=prompt)],
+    )
+    return session
+
+
+@pytest.mark.asyncio
+async def test_involved_shows_default_sets_prompt_and_warns_on_bad_level(tmp_path):
+    """无参显示档位与可选值；设置时大小写不敏感并同步提示词；非法值不修改."""
+    prompt = "You are MitoCode.\n\nUser-Involved: Low\n"
+    session = _prompt_session(prompt)
+    orchestrator = _FakeOrchestrator(sessions={0: session})
+    orchestrator._system_prompt = prompt
+    ctx, buffer = _ctx(tmp_path, orchestrator=orchestrator)
+
+    assert ctx.state.user_involved == "Low"
+    await dispatch("/involved", ctx)
+    shown = buffer.getvalue()
+    assert "involved: Low" in shown
+    assert "Sleep" in shown and "All" in shown
+
+    await dispatch("/involved hIgH", ctx)
+    assert ctx.state.user_involved == "High"
+    assert "User-Involved: High" in session.system_prompt
+    assert session.messages[0].message == session.system_prompt
+    assert "User-Involved: High" in orchestrator._system_prompt
+    assert "User-Involved set to High" in buffer.getvalue()
+
+    before = (
+        ctx.state.user_involved,
+        session.system_prompt,
+        orchestrator._system_prompt,
+    )
+    await dispatch("/involved bogus", ctx)
+    after = (
+        ctx.state.user_involved,
+        session.system_prompt,
+        orchestrator._system_prompt,
+    )
+    assert after == before
+    assert "not a User-Involved level" in buffer.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_involved_syncs_every_live_session_and_inserts_missing_block(tmp_path):
+    """所有存活会话（对象/字典 system 块、缺失块）都同步为新档位."""
+    main = _prompt_session("Main prompt.\n", blocks=[])
+    child = _prompt_session(
+        "Child prompt.\n",
+        blocks=[{"role": "system", "message": "Child prompt.\n"}],
+    )
+    orchestrator = _FakeOrchestrator(
+        sessions={0: main, 1: child},
+        snapshot=[
+            {"id": 0, "name": "Main", "state": "idle", "parent_id": None},
+            {"id": 1, "name": "Child", "state": "idle", "parent_id": 0},
+        ],
+    )
+    ctx, _ = _ctx(tmp_path, orchestrator=orchestrator)
+
+    await dispatch("/involved medium", ctx)
+
+    assert "User-Involved: Medium" in main.system_prompt
+    assert main.messages and main.messages[0].role == "system"
+    assert "User-Involved: Medium" in main.messages[0].message
+    assert "User-Involved: Medium" in child.system_prompt
+    assert "User-Involved: Medium" in child.messages[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_status_shows_involved_row(tmp_path):
+    """/status 表格包含 involved 行."""
+    ctx, buffer = _ctx(tmp_path)
+
+    await dispatch("/status", ctx)
+
+    text = buffer.getvalue()
+    involved_lines = [
+        line for line in text.splitlines() if line.strip().startswith("involved")
+    ]
+    assert involved_lines
+    assert "Low" in involved_lines[0]
+
+
+@pytest.mark.asyncio
+async def test_involved_handles_empty_prompt_and_block_only_sessions(tmp_path):
+    """system_prompt 为空时也要落块；仅有 system 块时回写 system_prompt."""
+    empty_prompt = SimpleNamespace(system_prompt="", messages=[])
+    block_only = SimpleNamespace(
+        messages=[{"role": "system", "message": "Block prompt.\n"}]
+    )
+    orchestrator = _FakeOrchestrator(
+        sessions={0: empty_prompt, 1: block_only},
+        snapshot=[
+            {"id": 0, "name": "Main", "state": "idle", "parent_id": None},
+            {"id": 1, "name": "Child", "state": "idle", "parent_id": 0},
+        ],
+    )
+    ctx, _ = _ctx(tmp_path, orchestrator=orchestrator)
+
+    await dispatch("/involved Sleep", ctx)
+
+    assert "User-Involved: Sleep" in empty_prompt.system_prompt
+    assert empty_prompt.messages[0].role == "system"
+    assert empty_prompt.messages[0].message == empty_prompt.system_prompt
+    assert "User-Involved: Sleep" in block_only.system_prompt
+    assert "User-Involved: Sleep" in block_only.messages[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_involved_end_to_end_with_real_orchestrator_and_session(tmp_path):
+    """端到端：真实编排器/会话下 /involved 更新提示词，/clear 新会话继承新档位."""
+    from mitocode.cli.bootstrap import build_system_prompt
+    from mitocode.core.agent.agent_orchestrator import AgentOrchestrator
+    from mitocode.core.chat_provider.scenario_provider import ScenarioProvider
+
+    orchestrator = AgentOrchestrator(
+        default_provider=ScenarioProvider(),
+        system_prompt=build_system_prompt(tmp_path),
+        workspace=tmp_path,
+    )
+    main = await orchestrator.create_session(
+        name="Main", description="Interactive session"
+    )
+    ctx, buffer = _ctx(tmp_path, orchestrator=orchestrator)
+    ctx.state.main_id = main.agent_id
+    assert "User-Involved: Low" in main.system_prompt
+
+    await dispatch("/involved high", ctx)
+
+    assert ctx.state.user_involved == "High"
+    assert "User-Involved: High" in main.system_prompt
+    assert "User-Involved: High" in main.messages[0].message
+    assert "User-Involved: High" in orchestrator.system_prompt
+
+    await dispatch("/clear", ctx)
+    replaced = ctx.state.main_session()
+    assert replaced.agent_id != main.agent_id
+    assert "User-Involved: High" in replaced.system_prompt
+    assert "User-Involved: High" in replaced.messages[0].message
+
+    await dispatch("/status", ctx)
+    involved_lines = [
+        line
+        for line in buffer.getvalue().splitlines()
+        if line.strip().startswith("involved")
+    ]
+    assert involved_lines and "High" in involved_lines[0]

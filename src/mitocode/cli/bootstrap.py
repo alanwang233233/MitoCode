@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Awaitable,
     Callable,
     List,
@@ -41,10 +42,16 @@ from mitocode import APP_VERSION, MITOCODE_CONFIG_PATH
 from mitocode.cli.approval import CliApprover
 from mitocode.cli.args import CliArgs
 from mitocode.cli.config import (
+    DEFAULT_USER_INVOLVED,
     KNOWN_REASONING_EFFORTS,
     ProviderConfig,
+    find_user_involved,
+    normalize_user_involved,
+    read_user_involved,
     resolve_provider_config,
+    with_user_involved,
 )
+from mitocode.core.agent.user_involved import sync_default_user_involved
 from mitocode.cli.errors import MitoCodeCliConfigError
 from mitocode.cli.question import CliQuestionAsker
 from mitocode.cli.ui import CliUI
@@ -103,6 +110,7 @@ Python constant none of them can edit.
 
 MINIMAL_PROMPT = (
     "You are MitoCode, an interactive coding agent running in the user's terminal."
+    f"\nUser-Involved: {DEFAULT_USER_INVOLVED}"
 )
 """Last-resort persona, used only when the packaged ``general`` template is gone.
 
@@ -481,6 +489,7 @@ def build_system_prompt(
     skills: Sequence[Skill] = (),
     templates: Sequence[AgentTemplate] = (),
     persona: Optional[AgentTemplate] = None,
+    user_involved: Optional[str] = None,
 ) -> str:
     """Render the default system prompt for one workspace.
 
@@ -503,14 +512,26 @@ def build_system_prompt(
             ``None`` when none was usable.  ``None`` or a blank persona degrades
             to :data:`MINIMAL_PROMPT` with a warning rather than failing
             startup.
+        user_involved: Explicit ultrateam User-Involved level rendered into
+            the prompt.  ``None`` keeps a valid level already present in the
+            persona and otherwise defaults to :data:`DEFAULT_USER_INVOLVED`.
+            The ``/involved`` command keeps the live prompt's line in sync.
 
     Returns:
-        The persona (its ``{workspace}`` placeholder filled in) followed by
+        The persona (its ``{workspace}`` placeholder filled in and its
+        ``User-Involved`` line set to *user_involved*) followed by
         :data:`SKILLS_PROMPT_SECTION` when *skills* is non-empty and
         :data:`TEMPLATES_PROMPT_SECTION` when *templates* is non-empty.
     """
     resolved = Path(workspace).resolve()
     prompt = _default_persona(persona, resolved)
+    explicit = (
+        normalize_user_involved(user_involved)
+        if user_involved is not None
+        else None
+    )
+    level = explicit or find_user_involved(prompt) or DEFAULT_USER_INVOLVED
+    prompt = with_user_involved(prompt, level)
     if skills:
         # One line per skill, whatever a Skill value built outside the parser
         # carries: a description with newlines would otherwise turn the
@@ -659,6 +680,24 @@ def build_template_manager(workspace: Workspace) -> AgentTemplateManager:
     return AgentTemplateManager(list(template_roots(workspace)))
 
 
+def _sync_restored_user_involved(
+    orchestrator: AgentOrchestrator, session: Any
+) -> None:
+    """Carry a restored session's User-Involved level into the default prompt.
+
+    A restored main session may have been saved under a higher or lower level
+    than the fresh default prompt built during startup.  Future sessions
+    (``/clear``, child agents) inherit the orchestrator default, so it is
+    aligned to the restored prompt's level.
+
+    Args:
+        orchestrator: Live orchestrator holding the default system prompt.
+        session: Restored main session whose prompt carries the level.
+    """
+    level = read_user_involved(getattr(session, "system_prompt", ""))
+    sync_default_user_involved(orchestrator, level)
+
+
 async def bootstrap(
     args: CliArgs, ui: CliUI, approver: CliApprover, restore: Optional[dict] = None
 ) -> Bootstrapped:
@@ -783,6 +822,8 @@ async def bootstrap(
             main_session = await orchestrator.create_session(
                 name="Main", description="Interactive session"
             )
+        if restore_succeeded:
+            _sync_restored_user_involved(orchestrator, main_session)
     except BaseException:
         # MCP is live at this point and its manager would otherwise be lost
         # with the exception, orphaning every server subprocess it started.

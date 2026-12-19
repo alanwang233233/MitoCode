@@ -2066,3 +2066,28 @@ async def test_select_session_with_one_session_and_no_new_stays_quiet():
 
     assert await select_session(ui, [only], allow_new=False) == "id-one"
     assert buffer.getvalue() == ""
+
+
+@pytest.mark.asyncio
+async def test_switch_to_syncs_involved_level_to_state_and_default(tmp_path):
+    """切换到带 User-Involved: High 的会话后，状态和编排器默认同步为 High."""
+    orchestrator = _FakeSwitchOrchestrator()
+    orchestrator._system_prompt = "Default.\nUser-Involved: Low\n"
+    state = _manager_state(main_id=0)
+    state.user_involved = "Low"
+    manager, ui, store, clock = _make_manager(tmp_path, orchestrator, state)
+    main = await orchestrator.create_session(
+        name="Main", description="Interactive session"
+    )
+    state.main_id = main.agent_id
+    await manager.start_new_session(main)
+    record = _switch_record(workspace=str(tmp_path))
+    record["agents"][0]["system_prompt"] = (
+        "Restored.\nUser-Involved: High\n"
+    )
+
+    assert await manager.switch_to(record) is True
+
+    assert state.user_involved == "High"
+    assert "User-Involved: High" in orchestrator._system_prompt
+    assert "User-Involved: Low" not in orchestrator._system_prompt
