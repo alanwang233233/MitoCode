@@ -1,49 +1,8 @@
 """Application entry point for the MitoCode interactive CLI.
 
-:func:`main` is the only place that decides the process exit code.  It parses
-arguments, answers ``--version``/``--help`` without a terminal, refuses a non
-interactive stdin/stdout, and then hands one run to
-:func:`_amain` inside :func:`asyncio.run`.  :func:`run` is the console-script
-target and only wraps :func:`main` in ``SystemExit``.
-
-The startup order is a constraint, not a preference:
-
-1. arguments, version/help and the terminal check (no logging yet, so a
-   non-interactive invocation never touches the log directory);
-2. workspace confirmation (when ``.mitocode/config.json`` is missing) and
-   logging takeover, in that order: a declined workspace must not create the
-   log directory, and every log lives inside the workspace;
-3. the workspace lock, taken before anything is written and released on the
-   way out: one workspace runs one CLI, because two instances write the same
-   session records and the last save wins.  A workspace that is already
-   locked is reported with the risk spelled out, and the user decides
-   whether to force entry;
-4. provider setup (interactive when the credential file is missing), then the
-   console's UI, approver, saved-session selection (``SessionStore`` +
-   :func:`~mitocode.cli.sessions.select_session`, which only needs the
-   workspace) and :func:`bootstrap`, which resolves the workspace, registers
-   tools, starts MCP and restores or creates the main session;
-5. state, session manager, autosave task, event pump task and REPL, in that
-   order, because the pump must be consuming events before the first turn can
-   produce any;
-6. ``SIGINT`` is routed to :meth:`Repl.handle_sigint` when the platform supports
-   it, then the REPL runs.
-
-Teardown lives in ``finally`` and is equally ordered: the autosave task is
-stopped first, then the session manager writes its final forced save, then the
-pump task is cancelled and awaited, because it renders into the UI and MCP
-shutdown may log; ``mcp.stop()`` runs under :func:`asyncio.shield` so a second
-``Ctrl+C`` cannot leave a subprocess behind.  MCP shutdown failures are logged
-and never change the exit code.  The ``try`` starts as soon as
-:func:`bootstrap` returns, so a banner, state, pump, REPL or task-creation
-failure still stops MCP; bootstrap itself rolls back a manager it had already
-started.  The workspace lock is released after all of that, whatever the exit
-path was.
-
-Errors surface once: configuration and application errors print a red panel and
-return ``1``, a ``KeyboardInterrupt`` during startup returns ``130``, and an
-unexpected exception is logged with its traceback before the same panel and
-``1``.  Nothing here prints a resolved credential.
+`main` parses arguments, requires an interactive terminal, prepares the
+workspace and provider, and runs one REPL session. It is the only place that
+decides the process exit code and reports startup errors.
 """
 
 from __future__ import annotations
@@ -226,16 +185,15 @@ async def _stop_mcp(manager: Optional[McpManager]) -> None:
 
 
 async def _amain(args: CliArgs, log_path: Any, console: Console) -> int:
-    """Start the components in the design's order and run the REPL.
+    """Start the CLI components and run the REPL.
 
     Args:
         args: Parsed command line arguments.
-        log_path: Log file reported by :func:`configure_logging`; stored on the
-            state so ``/log`` can show it and printed on exit under ``--debug``.
+        log_path: Log file path stored on the state and shown under `--debug`.
         console: Themed console the UI renders through.
 
     Returns:
-        The REPL's exit code, ``0`` for every clean exit path.
+        The REPL's exit code, `0` for every clean exit path.
 
     Raises:
         MitoCodeCliError: Configuration is invalid.
@@ -564,25 +522,16 @@ def _run_in_workspace(args: CliArgs, console: Console, workspace_path: Path) -> 
 def _start(argv: Sequence[str] | None) -> int:
     """Parse arguments and run one session.
 
-    The workspace check happens before logging is configured, so declining it
-    leaves nothing on disk. Provider setup runs after logging because the
-    credential file is inside the same workspace as the log; cancelling it
-    therefore leaves only the workspace's own ``.mitocode/logs`` behind. There
-    is no home-directory fallback.
-
     Args:
-        argv: Argument list without the program name, or ``None`` for
-            :data:`sys.argv`.
+        argv: Argument list without the program name, or `None` for `sys.argv`.
 
     Returns:
-        ``0`` for version, help or a clean session, ``1`` when the user
-        declines the workspace or cancels provider setup, or ``2`` without a
-        terminal.
+        `0` for version, help or a clean session, `1` when the user declines
+        the workspace or cancels provider setup, or `2` without a terminal.
 
     Raises:
         MitoCodeCliConfigError: The workspace cannot be created, the log
-            directory cannot be created, or the provider file cannot be
-            written.
+            directory cannot be created, or the provider file cannot be written.
     """
     args = parse_args(argv)
 

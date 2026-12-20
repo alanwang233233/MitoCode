@@ -1,23 +1,9 @@
 """Slash-command registry and handlers for the interactive CLI.
 
-Every command is an ``async`` handler registered under a bare name (``help``,
-not ``/help``) with a usage string and a one-line description.  ``dispatch`` is
-the only entry point: a line that does not start with ``/`` is a prompt, not a
-command, and returns ``None``; an unknown command prints one red line and
-returns an ordinary :class:`CommandResult` so the REPL keeps running.
-
-Two rules keep commands from taking down the REPL.  Handlers that address an
-agent by id verify the id and warn instead of indexing a missing session, and
-every handler that can fail for a recoverable reason (a bad model number, an
-applied prompt answer) reports through
-:class:`~mitocode.cli.ui.CliUI` rather than raising.  A command's failures are
-never a reason to exit: only ``/exit`` and ``/quit`` return
-``exit_requested=True``.
-
-The handlers are deliberately shallow over the objects in
-:class:`~mitocode.cli.state.CliState`; the orchestrator, provider, MCP manager
-and approver are duck-typed, so the tests drive them with fakes and no command
-needs a terminal or a network connection.
+Every command is an async handler registered under a bare name with usage and
+description strings; `dispatch` is the only entry point. Handler failures are
+reported through `CliUI` rather than raised, and only `/exit` and `/quit`
+return `exit_requested=True`.
 """
 
 from __future__ import annotations
@@ -895,17 +881,9 @@ async def _cmd_sessions(ctx: CommandContext, args: List[str]) -> CommandResult:
 async def _cmd_demo(ctx: CommandContext, args: List[str]) -> CommandResult:
     """Replay one saved session with synthetic pacing, read-only.
 
-    The demo never opens the replayed session: the current one stays live and
-    stays current, so after the "press any key" hold the prompt returns to
-    exactly the conversation the user left.
-
-    The order is deliberate.  The session is written to disk first, so the
-    replay shows what is actually stored rather than what a stale file
-    holds.  The work that is still running is then stopped for real -- the
-    confirmation prompt only records the answer, it does not stop anything --
-    and a session that refuses to stop aborts the replay.  Finally the
-    replay reads the stored record rather than the live session, so it never
-    walks a list the event pump is still appending to.
+    The current session stays live and current. The session is saved first, any
+    running work is stopped, and the replay reads the stored record rather than
+    the live session.
 
     Args:
         ctx: Command context.

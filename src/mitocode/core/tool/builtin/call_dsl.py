@@ -1,53 +1,7 @@
-"""Parser for the nested tool-call mini-DSL produced by the model.
+"""Parser for the nested tool-call mini-DSL emitted by models.
 
-The DSL is the string a model emits when it wants one tool to call another
-with a whole argument string already rendered, for example::
-
-    Bash("python -m pytest test/")
-    Grep(pattern="TODO", path="src")
-    Background(call='Bash("ls")', timeout=300000)
-
-The text is handed to us whole and is therefore untrusted.  It is parsed
-with :func:`ast.parse` in ``mode="eval"`` rather than with a regex because
-the format nests quotes and escapes (``Bash("echo 'hi'")``,
-``Bash("echo \\"hi\\"")``) that a regular expression mangles.  Parsing builds
-an AST and executes nothing; every value is then recovered with
-:func:`ast.literal_eval`, which accepts only Python literals and cannot run
-code even in principle.
-
-Acceptance is deliberately narrow.  Only an :class:`ast.Call` whose callee
-is a bare :class:`ast.Name` is a tool call, so ``os.system("ls")`` — an
-:class:`ast.Attribute` — is rejected, as is anything that is not a call at
-all.  A callee *name* is only ever carried forward as a string for the
-caller to look up in a registry; nothing here resolves it to a callable, so
-a name such as ``__import__`` is inert.  Any parse failure, including a
-:class:`SyntaxError`, is re-raised as
-:class:`~mitocode.core.tool.builtin.errors.MitoCodeBuiltinToolError` so a
-malformed string cannot escape as a raw parser error.
-
-    **What is deliberately *not* validated here.**  Two gaps were reviewed and
-    accepted, because closing them here would duplicate a contract that already
-    exists elsewhere rather than add safety:
-
-    * **No schema type checking.**  :func:`bind_arguments` never reads
-      ``properties[name]["type"]``, so ``Mixed(["a", "b"])`` binds a ``list`` to
-      a parameter the schema describes as a ``string``.  That degrades safely:
-      the tool runs, raises, and
-      :func:`~mitocode.core.tool.builtin.errors.tool_boundary` turns the
-      exception into an ``"Error: ..."`` line the model can read.  The tool's
-      own signature is the real type contract; a second copy here would drift
-      away from it.
-    * **The accepted value set is wider than "strings, numbers and booleans".**
-      :func:`ast.literal_eval` also admits ``bytes``, ``set``, ``tuple``,
-      ``complex`` and nested containers, and a numeric literal can overflow --
-      ``1e400`` becomes ``inf``, which is why the example above uses an integer
-      ``timeout``.  The same degradation applies.  Callers that pass a parsed
-      value onward to arithmetic (a timeout, a deadline, a poll interval) must
-      clamp it themselves.
-
-    Leading and trailing whitespace is stripped before parsing, because
-    :func:`ast.parse` reads a leading space as an indented statement block
-    rather than an expression, and the text is model-generated.
+Parses expressions like ``Bash("ls")`` or ``Grep(pattern="TODO")`` using
+``ast.parse`` and ``ast.literal_eval``; no code is executed.
 """
 
 import ast
@@ -120,26 +74,16 @@ class ParsedCall:
 
 
 def _excerpt(text: Any) -> str:
-    """Render untrusted *text* for inclusion in an error message.
+    """Render untrusted *text* for an error message, bounded and total.
 
-    This function is total: it never raises.  It is called from inside
-    ``except`` blocks, so an exception here would escape the error boundary
-    entirely -- the same bug class as a ``__str__`` that raises, which
-    :func:`~mitocode.core.tool.builtin.errors.safe_exception_message` exists to
-    contain on the other side of this package.  Unlike that helper, the
-    concern here is not an exception's message but *untrusted input*: the
-    caller may hand over something that has no ``len`` at all, so anything
-    without the string/bytes protocol is rendered as its type name instead of
-    being measured.
+    Never raises.
 
     Args:
-        text: The offending source, which may be arbitrarily long and may not
-            be a string.
+        text: Source value; may be long or not a string.
 
     Returns:
-        A ``repr`` of at most :data:`_MAX_EXCERPT` characters, followed by a
-        total-length marker when the text was truncated, or a ``<TypeName>``
-        marker when *text* is neither ``str`` nor ``bytes``.
+        ``repr`` clipped to `_MAX_EXCERPT` characters (with a total-length
+        marker when truncated), or ``<TypeName>`` for non-string/bytes input.
     """
     if not isinstance(text, (str, bytes)):
         return f"<{type(text).__name__}>"
@@ -149,26 +93,17 @@ def _excerpt(text: Any) -> str:
 
 
 def _clip_name(name: Any, limit: int = _MAX_NAME) -> str:
-    """Render one identifier for an error message, bounded.
+    """Render one identifier for an error message, bounded and total.
 
-    A sibling of :func:`_excerpt` rather than a reuse of it, because the two
-    render different things.  :func:`_excerpt` renders *source text* and so
-    wraps it in ``repr`` quotes and escapes non-ASCII; an identifier already
-    carries its own quoting at the call site, so routing it through a ``repr``
-    helper would emit doubled quotes and mangle a non-ASCII name into escape
-    sequences.  This returns the name as written, clipped.
-
-    Like :func:`_excerpt`, this is total and never raises: it builds error
-    messages and must not be able to fail while reporting a failure.
+    Never raises.
 
     Args:
-        name: The identifier to render.  Expected to be a ``str``, but a schema
-            key need not be, so a non-string renders as its type.
-        limit: Longest prefix to keep.
+        name: Identifier to render; non-strings render as their type name.
+        limit: Maximum characters to keep.
 
     Returns:
-        *name* unchanged when it is within *limit*, otherwise its first *limit*
-        characters followed by a marker reporting how many were dropped.
+        *name* clipped to *limit* characters with a dropped-count marker when
+        truncated.
     """
     if not isinstance(name, str):
         return f"<{type(name).__name__}>"
@@ -234,23 +169,19 @@ def _literal(node: ast.expr, label: str) -> Any:
 def parse_call(text: str) -> ParsedCall:
     """Parse ``ToolName("arg", key=value)`` into its parts.
 
-    Uses :func:`ast.parse` in ``mode="eval"`` rather than a regex: the mini-DSL
-    nests quotes and escapes, which a regex mangles.  Only an ``ast.Call`` on a
-    bare ``ast.Name`` with literal arguments is accepted, and every value goes
-    through :func:`ast.literal_eval`, which cannot execute anything.
+    Only a call on a bare name with literal arguments is accepted. Leading and
+    trailing whitespace is stripped.
 
     Args:
-        text: The raw DSL string emitted by the model.  Untrusted.
+        text: Raw DSL string emitted by the model.
 
     Returns:
-        A :class:`ParsedCall` whose arguments are real Python values, so
-        ``timeout=300000`` is an ``int`` and not the string ``"300000"``.
+        A `ParsedCall` with literal-evaluated arguments.
 
     Raises:
-        MitoCodeBuiltinToolError: If *text* cannot be parsed, is not a call,
-            is not called on a bare name, carries a non-literal argument, or
-            repeats a keyword argument.  The message names the offending input
-            and always contains ``"not a tool call"`` for the shape rejections.
+        MitoCodeBuiltinToolError: If *text* cannot be parsed, is not a call on
+            a bare name, carries a non-literal argument, uses ``**`` unpacking,
+            or repeats a keyword. Shape errors contain ``"not a tool call"``.
     """
     try:
         # Leading whitespace is stripped because `ast.parse` reads a leading
@@ -318,43 +249,20 @@ def parse_call(text: str) -> ParsedCall:
 def bind_arguments(spec: ToolSpec, parsed: ParsedCall) -> Dict[str, Any]:
     """Map positional DSL arguments onto *spec*'s schema properties, in order.
 
-    Property order comes from ``spec.parameters_schema["properties"]``, which
-    for an annotation-derived schema is signature order, so ``Two("a", "b")``
-    binds to ``first="a", second="b"``.  Positional arguments fill in that
-    order first and explicit keywords are then overlaid on top, which lets a
-    caller spell out a later argument while leaving an earlier one positional.
-    A parameter supplied *both* ways is refused rather than resolved, because
-    Python itself refuses it with ``TypeError: got multiple values for
-    argument`` and silently keeping one of the two would drop a value the model
-    believed it had passed.
-
-    Whether a keyword collides with a positional is only knowable here and not
-    in :func:`parse_call`, which has no spec: ``Tool("a", command="b")`` is a
-    collision exactly when the first positional binds to ``command``.
-
-    The call's own name is checked against *spec* before anything else happens.
-    That is a consistency assertion, not an allowlist: it adds no knowledge of
-    which tools exist -- the registry stays the single source of truth for that
-    -- it only confirms that the spec this function was handed is the spec the
-    call actually named.  Without it, a dispatcher that resolved the wrong spec
-    would bind one tool's arguments to another's parameters silently.
-
-    The schema's ``type`` is not consulted; see this module's docstring for why
-    that widening is accepted.
+    Positional arguments fill properties in schema order; explicit keywords
+    are overlaid afterward. Schema ``type`` is not validated.
 
     Args:
-        spec: The registered tool the call is aimed at.
-        parsed: The result of :func:`parse_call` for that tool.
+        spec: Registered tool the call targets.
+        parsed: Parsed call for that tool.
 
     Returns:
-        A dict of bound keyword arguments ready to be passed to the tool.
+        Bound keyword arguments ready to pass to the tool.
 
     Raises:
-        MitoCodeBuiltinToolError: If the call names a different tool than
-            *spec* does, has more positional arguments than the tool declares,
-            names an unknown keyword, supplies one parameter both positionally
-            and by keyword, or omits a required parameter.  Each message names
-            the tool and lists the parameters it expected.
+        MitoCodeBuiltinToolError: If the call names a different tool, supplies
+            too many positionals, supplies a parameter both positionally and
+            by keyword, names an unknown keyword, or omits a required one.
     """
     if parsed.tool_name != spec.name:
         raise MitoCodeBuiltinToolError(

@@ -1,33 +1,7 @@
-"""Approval protocol for the workspace-confined built-in tools.
+"""Approval protocol for built-in tool operations outside the workspace root.
 
-Every built-in tool resolves its paths through one chokepoint that refuses to
-act outside the workspace root.  What happens at that chokepoint for a request
-that *does* escape is not a hard-coded policy in this module — it is delegated
-to an :class:`Approver`, a one-method protocol, so that the shipped behaviour
-(:class:`AlwaysAllow`) can later be swapped for a TUI confirmation dialog
-without touching a single tool.
-
-The seam is deliberately small:
-
-* :class:`ApprovalDecision` — ``ALLOW`` or ``DENY``, nothing else.
-* :class:`ApprovalRequest` — what is being attempted, in the three pieces a
-  human needs in order to answer sensibly: the ``action`` (``"bash"``,
-  ``"read"``, ``"write"``, ``"edit"``), the ``detail`` (the command, or the
-  resolved absolute path), and the ``reason`` (why approval is needed).
-* :class:`Approver` — ``async def request(req) -> ApprovalDecision``.
-
-The method is ``async`` even though both shipped implementations never await
-anything, because the real implementation will have to hand control to the
-TUI's event loop and wait for a keystroke.  Making the protocol synchronous
-now would mean changing the call sites later, at the exact moment someone is
-adding a dialog.
-
-A denial becomes a refusal string at the call site rather than an
-exception, because the model can react to a refusal and a traceback is only
-noise in a transcript.  Note that no timeout is built into the protocol: how
-long to wait for a verdict is a property of the call site (``paths.resolve``
-and ``shell_tools.Bash``), not of the approver, and only one of those call
-sites ever has to wait on a human.
+An `Approver` decides whether an out-of-root operation may proceed. Denials are
+returned to the model as refusal strings rather than raised as exceptions.
 """
 
 from dataclasses import dataclass
@@ -36,20 +10,10 @@ from typing import Protocol, runtime_checkable
 
 
 class ApprovalDecision(Enum):
-    """The answer an :class:`Approver` gives to an :class:`ApprovalRequest`.
+    """Decision returned by an `Approver` for an `ApprovalRequest`.
 
-    A two-valued enum rather than a boolean, so a future policy cannot smuggle
-    in "allow but warn" by widening a ``bool``'s meaning, and so a printed
-    decision (``ApprovalDecision.ALLOW``) reads as a decision rather than as a
-    bare flag.  The string values are the wire/log form: they are what a
-    refusal string quotes back to the model.
-
-    This is a plain :class:`enum.Enum`, deliberately *not* a ``str`` mixin the
-    way ``McpServerKind`` in :mod:`mitocode.core.mcp` is, so that the two
-    vocabularies cannot be confused by analogy.  ``str(ApprovalDecision.DENY)``
-    is ``"ApprovalDecision.DENY"``, not ``"deny"``: a caller interpolating a
-    decision into a message the model reads must interpolate ``.value``
-    explicitly or hand the model Python's repr.
+    The string values are the wire/log form. ``str(ApprovalDecision.DENY)`` is
+    ``"ApprovalDecision.DENY"``; interpolate ``.value`` for the plain word.
     """
 
     ALLOW = "allow"
@@ -58,21 +22,13 @@ class ApprovalDecision(Enum):
 
 @dataclass
 class ApprovalRequest:
-    """A single operation that escaped the workspace root and needs a verdict.
-
-    Mutable rather than frozen because the request is a plain value object
-    passed by reference to a human-facing dialog, which may want to annotate
-    or normalise it (trimming a very long command, for instance) before
-    showing it.
+    """A single operation outside the workspace root needing an approval verdict.
 
     Attributes:
-        action: The kind of operation being attempted. One of ``"bash"``,
-            ``"read"``, ``"write"`` or ``"edit"`` — the display vocabulary the
-            built-in tools use, not a class name.
-        detail: The concrete thing the operation would touch: the command line
-            for ``Bash``, the resolved absolute path for the file tools.
-        reason: Why approval is required at all, phrased for a human (for
-            example ``"outside workspace root"``).
+        action: Operation kind: ``"bash"``, ``"read"``, ``"write"``, or
+            ``"edit"``.
+        detail: The command line or resolved absolute path being attempted.
+        reason: Human-readable reason approval is required.
     """
 
     action: str
@@ -82,26 +38,10 @@ class ApprovalRequest:
 
 @runtime_checkable
 class Approver(Protocol):  # pylint: disable=too-few-public-methods
-    """Decides whether an out-of-root operation may proceed.
+    """Protocol for objects that decide whether an out-of-root operation proceeds.
 
-    Structural, not nominal: an approver is any object that exposes a
-    ``request`` attribute, so a test can pass a hand-written stub or a future
-    TUI dialog without inheriting from anything here.
-
-    What ``runtime_checkable`` checks is *attribute presence, and nothing
-    else*.  ``isinstance(obj, Approver)`` does not inspect ``request``'s
-    signature and does not care whether it is a coroutine function: a
-    synchronous ``request``, a plain lambda assigned to ``request``, or a
-    ``request(self, prompt, timeout)`` all pass.  A wrongly shaped approver is
-    therefore caught by the ``await`` at the call site — ``TypeError: object
-    'function' can't be used in 'await' expression`` — and never by
-    ``isinstance``.  Read the check as a cheap sanity test for the *absence* of
-    ``request``, the one disqualifier it does apply, and never as proof that an
-    implementation conforms.
-
-    Only one method exists on purpose.  The protocol must stay the smallest
-    surface that every future implementation — including an interactive one
-    that has to render into another process's event loop — can actually honour.
+    Any object with an async ``request`` method qualifies. ``isinstance``
+    checks only for attribute presence, not signature or awaitability.
     """
 
     async def request(  # pylint: disable=unnecessary-ellipsis
@@ -123,23 +63,9 @@ class Approver(Protocol):  # pylint: disable=too-few-public-methods
 
 
 class AlwaysAllow:  # pylint: disable=too-few-public-methods
-    """The shipped default approver: every request is allowed.
+    """Default approver that allows every request.
 
-    Why this is the default rather than a prompt: the approval seam exists so
-    that the *policy* is pluggable, not so that shipping built-in tools blocks
-    on a UI decision.  Landing an interactive dialog as a prerequisite for
-    ``Read``/``Write``/``Bash`` would couple thirteen tools to a TUI that has not
-    been designed yet, and would make the very first ``python -m mitocode``
-    run interactive.  With ``AlwaysAllow`` installed the tools are fully usable
-    today, the chokepoint is still exercised on every escape (so switching
-    policy is a one-line change in ``ToolContext``), and the shipped behaviour
-    of ``AlwaysAllow`` and of a future dialog that always says yes is
-    observationally identical — which makes the swap safe to defer rather than
-    urgent.
-
-    Note that the approver is only consulted on *escape*.  Ordinary in-root
-    reads and writes never ask, so a permissive default does not produce a
-    dialog per keystroke.
+    Only consulted when an operation escapes the workspace root.
     """
 
     async def request(  # pylint: disable=unused-argument

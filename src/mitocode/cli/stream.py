@@ -1,15 +1,7 @@
-"""Line-buffered renderer for assistant text streamed into the CLI.
+"""Line-buffered streaming renderer for assistant text in the CLI.
 
-The model arrives in arbitrary pieces, so a renderer cannot treat each delta as
-a complete markdown document. :class:`StreamingRenderer` instead buffers until
-it has full lines, prints each line once, and switches to a raw code mode inside
-```` ``` ```` fences. ``flush()`` drains a trailing partial line at the end of a
-turn, which keeps the live transcript lossless without ever re-rendering text
-that was already shown.
-
-Nothing here reads global state or touches the terminal directly: the renderer
-only calls the :class:`rich.console.Console` it is given, which makes it usable
-both by the live UI and by tests writing to a ``StringIO``.
+Buffers streamed deltas into lines, renders markdown prose and passes fenced
+code through verbatim, with `flush()` draining any trailing partial line.
 """
 
 from __future__ import annotations

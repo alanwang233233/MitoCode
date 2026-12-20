@@ -28,54 +28,21 @@ class AgentRuntime:
 
     @staticmethod
     async def run(session: AgentSession) -> AsyncGenerator[Dict[str, Any], None]:
-        """
-        Main interaction loop for *session*: streams responses, handles tool
-        calls, and yields events.
+        """Run the streaming loop for `session`.
+
+        Streams assistant text and reasoning, executes tool calls, and
+        persists messages to the session.
 
         Yields:
-            Dict[str, Any]: A dictionary containing the event type and associated data.
-
-            Events:
-            --------------------
-            - system.cancelled:
-                Sent if the run is manually cancelled.
-                Format: {"event": "system.cancelled"}
-
-            - agent.text:
-                Streaming text delta from the assistant.
-                Format: {"event": "agent.text", "delta": str}
-
-            - agent.reasoning:
-                Streaming reasoning delta from a thinking model. The delta is
-                also persisted onto the session's pending buffer for replay in
-                the next request; this event drives the UI preview only.
-                Format: {"event": "agent.reasoning", "delta": str}
-
-            - agent.tool_call.header:
-                Initializes a tool call with its ID and name.
-                Format: {"event": "agent.tool_call.header", "id": str, "name": str}
-
-            - agent.tool_call.delta:
-                Streaming argument chunks for a specific tool call.
-                Format: {"event": "agent.tool_call.delta", "id": str, "delta": str}
-
-            - system.finished.tool_calls:
-                Signal that the LLM has finished proposing tool calls and
-                execution begins.
-                Format: {"event": "system.finished.tool_calls"}
-
-            - agent.tool_call.execution:
-                Indicates a tool is currently being invoked.
-                Format: {"event": "agent.tool_call.execution", "id": str, "name": str, "args": dict}
-
-            - agent.tool_call.result:
-                The output/return value from an executed tool.
-                Format: {"event": "agent.tool_call.result", "id": str, "success": bool, "result": str}
-
-            - system.finished.standard:
-                Signal that the agent has finished the current conversation
-                turn (stop/length).
-                Format: {"event": "system.finished.standard", "reason": str}
+            Event dicts with an `event` key and event-specific fields:
+            `system.cancelled` (no fields);
+            `agent.text` and `agent.reasoning` with `delta`;
+            `agent.tool_call.header` with `id` and `name`;
+            `agent.tool_call.delta` with `id` and `delta`;
+            `system.finished.tool_calls` (no fields);
+            `agent.tool_call.execution` with `id`, `name`, and `args`;
+            `agent.tool_call.result` with `id`, `success`, and `result`;
+            `system.finished.standard` with `reason`.
         """
         while True:
             if session.is_cancelled():

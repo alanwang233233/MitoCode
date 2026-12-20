@@ -1,40 +1,7 @@
-"""The interactive question panel for the MitoCode command line interface.
+"""Interactive arrow-key question panel for the MitoCode CLI.
 
-``AskUserQuestion`` is answered inside a turn, on a terminal the model does not
-own.  This module turns a batch of :class:`~mitocode.core.tool.builtin.question.Question`
-values into an arrow-key panel, one question at a time, and hands the answers
-back to the tool layer.
-
-Why a real ``prompt_toolkit`` ``Application`` instead of ``ui.ask()`` with a
-typed line: the answer is a *choice from a list*, and asking the user to type
-an option number is both slower and ambiguous -- entering free text is
-indistinguishable from choosing ``Other``.  An ``Application`` with
-``full_screen=False`` draws the panel where the prompt line would be, handles
-arrow keys and digits, and erases itself on exit, so the surrounding output is
-untouched.  The panel text itself is produced by the pure
-:func:`panel_lines`, which keeps rendering testable without a terminal.
-
-Why cancellation is a returned value rather than an exception: three keys
-(``Esc``, ``Ctrl+C``, ``Ctrl+D``) cancel the batch, and the tool layer already
-has a sentence for "the user declined".  An exception would abort the turn,
-which is exactly what asking a question must never do.  The dialog catches
-nothing; it sets ``None`` and exits normally, and the asker maps that to
-``None`` for the tool.
-
-Why two gates before a panel opens: :attr:`CliQuestionAsker` holds one lock so
-two sub-agents asking concurrently queue instead of stacking panels, and it
-checks ``ui.prompt_active`` both before and after acquiring that lock.  The
-flag is what stops a background question from stealing the main input line:
-``CliUI.ask`` sets it before its first ``await``, so there is no yield point
-between seeing the flag and opening the panel.  Re-checking inside the lock
-catches the case where the user started typing while the batch was queued.
-
-Why a third, shared flag: ``prompt_active`` only covers line prompts; the
-``Application`` behind this panel never sets it, so an approval or the REPL
-could open a second input surface over a live question panel.  The asker now
-claims ``ui.terminal_busy`` for the whole batch, the approver refuses a request
-while it is held, and ``CliUI.read_prompt`` waits for it to be released.  The
-claim is released in a ``finally`` so no cancellation path can strand it.
+Renders batches of `Question` values as one prompt_toolkit panel per question
+and returns answers, or `None` when the batch is cancelled.
 """
 
 from __future__ import annotations
@@ -107,26 +74,18 @@ def panel_lines(
     cursor: int = 0,
     chosen: Sequence[int] = (),
 ) -> List[Tuple[str, str]]:
-    """Render one question as styled ``(style, text)`` fragments.
-
-    The fragments are plain style strings rather than a ``Style`` object:
-    theming is a later concern, and the renderer only needs to know which row
-    is focused.  Every line ends in ``\\n`` -- ``FormattedTextControl`` joins
-    fragments verbatim, and a trailing newline keeps each line in its own row.
+    """Render one question as styled `(style, text)` fragments.
 
     Args:
-        question: The question to render.
-        index: One-based position of this question in the batch.
+        question: Question to render.
+        index: One-based position of the question in the batch.
         total: Number of questions in the batch.
-        cursor: Row the cursor is on, ``0 .. len(question.options)``; the last
-            index is the free-text row.
-        chosen: Indices of the rows checked in a multi-select question.  The
-            free-text row may be checked too.
+        cursor: Active row, `0 .. len(question.options)`; the last row is Other.
+        chosen: Checked row indices for a multi-select question.
 
     Returns:
-        The title, question text, option rows -- the free-text row always last
-        -- and the key hint, all as ``(style, text)`` fragments joined by
-        ``\\n`` at the end of each line.
+        Fragments for the title, question text, option rows (Other last), and
+        key hint; each line ends in `\\n`.
     """
     fragments: List[Tuple[str, str]] = []
 
@@ -187,22 +146,10 @@ def _option_rows(
 
 
 class QuestionDialog:  # pylint: disable=too-many-instance-attributes,too-few-public-methods
-    """One question rendered as an arrow-key panel.
+    """Render one question as an arrow-key panel.
 
-    The dialog owns only the interaction: it starts with the cursor on the
-    first row and no check marks, lets the key bindings move that state, and
-    closes on confirm or cancel.  Turning the resulting :class:`Draft` into an
-    answer string -- including the free-text follow-up -- is the asker's job,
-    so this class never touches the prompt line.
-
-    The attribute count is the dialog's whole state -- cursor, check marks,
-    result, terminal and key map -- and ``run`` is its only public method by
-    design: it is a one-shot command object, not a service.
-
-    Attributes:
-        question: The question being asked.
-        index: One-based position in the batch, shown in the title.
-        total: Number of questions in the batch, shown in the title.
+    Starts with the cursor on the first row and no selections; `run()` returns
+    the chosen `Draft`, or `None` when the user cancels.
     """
 
     def __init__(
@@ -492,21 +439,17 @@ class CliQuestionAsker:  # pylint: disable=too-few-public-methods
         self._lock = asyncio.Lock()
 
     async def ask(self, questions: Sequence[Question]) -> Optional[Sequence[str]]:
-        """Ask *questions* one at a time and return one answer per question.
+        """Ask questions one at a time and return one answer per question.
 
-        A batch that arrives while the main prompt is active is declined with
-        a note rather than stealing the input line, and the flag is checked
-        again after the lock is acquired because the user may have started
-        typing while this batch was queued.
+        Declines with a note and returns `None` when the main prompt is active or
+        the terminal is busy. Cancellation, including keyboard interrupts, is
+        returned as `None` rather than raised.
 
         Args:
-            questions: The questions to ask, in submission order.
+            questions: Questions to ask, in submission order.
 
         Returns:
-            One answer string per question, in the same order, or ``None``
-            when the batch was cancelled. A cancelled batch -- including an
-            interrupt -- is a value, never an exception: a question must not
-            be able to abort the turn.
+            One answer string per question, in order, or `None` when cancelled.
         """
         if self.ui.prompt_active:
             self.ui.note(TYPING_NOTICE)
@@ -521,24 +464,17 @@ class CliQuestionAsker:  # pylint: disable=too-few-public-methods
     async def _ask_with_lock_held(
         self, questions: Sequence[Question]
     ) -> Optional[Sequence[str]]:
-        """Run the batch while owning the terminal.
+        """Run the batch while owning the terminal and paused spinner.
 
-        The terminal is claimed before the first panel and released in a
-        ``finally``, so a cancel or interrupt cannot leave a later approval or
-        the REPL prompt stacked on a surviving panel. The claim covers the
-        whole batch, including the free-text ``Other`` follow-up, so ownership
-        is released exactly once here and never by a nested surface.
-
-        The spinner is paused around the same span and resumed in the same
-        ``finally``, so neither a cancel nor an interrupt can leave the turn
-        without its progress display.
+        Claims terminal ownership and pauses the spinner for the whole batch,
+        releasing and resuming both in a `finally` block.
 
         Args:
-            questions: The questions to ask, in submission order.
+            questions: Questions to ask, in submission order.
 
         Returns:
-            One answer per question, or ``None`` when the batch was cancelled
-            or another surface already owns the terminal.
+            One answer per question, or `None` when cancelled or the terminal is
+            busy.
         """
         if not self.ui.claim_terminal():
             self.ui.note(TERMINAL_BUSY_NOTICE)

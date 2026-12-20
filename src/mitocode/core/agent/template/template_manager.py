@@ -1,22 +1,7 @@
-"""Discovery and management of agent templates across ordered roots.
+"""Discover and manage agent templates across ordered root directories.
 
-:class:`AgentTemplateManager` scans an ordered list of root directories for
-template entries — one directory holding a ``template.json`` each — and serves
-the resulting catalogue: name, description and the validated message blocks a
-session is seeded with.
-
-Two rules shape the module, and they are the ones the skills manager applies.
-
-Roots are scanned in the order given and the first root offering a name wins, so
-a workspace can override a template that ships with the package; the shadowed
-duplicate stays visible through :meth:`AgentTemplateManager.issues`.  Scanning
-is strict per entry but forgiving overall: one broken template directory costs
-only itself and is recorded as a :class:`~mitocode.core.agent.template.template.TemplateIssue`,
-never raised, so the templates that work are always returned.
-
-The module knows nothing about *where* roots come from: choosing the workspace's
-``.mitocode/agent_templates``, the global copy or the packaged directory is the
-caller's (wiring layer's) decision, and no default path is hardcoded here.
+Templates are scanned in root order, with the first root claiming a name
+taking precedence. Per-entry errors are recorded as issues rather than raised.
 """
 
 import asyncio
@@ -190,26 +175,17 @@ class AgentTemplateManager:
     def find(
         self, name: str, *, sources: Sequence[str] = ()
     ) -> Optional[AgentTemplate]:
-        """Return the first admitted template called *name*, shadowed or not.
+        """Return the first admitted template named `name`, including shadowed ones.
 
-        :meth:`get` answers "what does the Agent tool get when it names this
-        template", which is the winner of the precedence rule.  Some callers
-        must instead ask "what did *this class of root* offer under that name",
-        and that is what this method is for: the winner can be a workspace
-        copy, and a caller that will not accept workspace content has to be
-        able to reach the copy the workspace shadowed.
+        Unlike `get`, this can reach templates shadowed by an earlier root.
 
         Args:
-            name: The template name to look for.
-            sources: Root labels to accept, in the order they were scanned.
-                Empty — the default — accepts every source, which makes this
-                equivalent to :meth:`get` except that shadowed entries are
-                reachable.
+            name: Template name to find.
+            sources: Root labels to accept, in scan order. Empty accepts all.
 
         Returns:
-            The first admitted match, or ``None``.  The result may be a
-            template that never reaches the catalogue because an earlier root
-            claimed its name.
+            The first admitted match, or `None`. The result may not be in the
+            visible catalogue if an earlier root claimed its name.
         """
         for template in self._all:
             if template.name != name:
@@ -263,22 +239,18 @@ class AgentTemplateManager:
         )
 
     def _root_is_usable(self, root: TemplateRoot, issues: List[TemplateIssue]) -> bool:
-        """Report whether *root* may be scanned, recording why when it may not.
+        """Return whether `root` is usable for scanning, recording refusals.
 
-        A symlinked root is refused rather than followed: discovery is the point
-        where content becomes a session's instructions, and a link planted where
-        the user expects a directory would serve templates from anywhere on the
-        disk.  The check comes first because the probes after it follow links
-        and, on Python 3.10, propagate their permission errors — which would
-        abort the scan instead of costing one root.
+        Symlinked, non-directory roots and roots that cannot be inspected are
+        refused; a missing root is skipped without an issue. Directory-listing
+        failures are recorded later by `_scan_root`.
 
         Args:
-            root: The root to judge.
-            issues: Issue accumulator; a refused root appends its reason.
+            root: Root to check.
+            issues: Issue accumulator receiving any refusal reason.
 
         Returns:
-            ``True`` when the root may be scanned.  A root that does not exist
-            is not an issue: only the packaged one is guaranteed to be there.
+            `True` if the root may be scanned.
         """
         try:
             if root.path.is_symlink():
@@ -378,24 +350,20 @@ class AgentTemplateManager:
         issues: List[TemplateIssue],
         claimed: Dict[str, str],
     ) -> None:
-        """Judge one candidate template directory.
+        """Validate one candidate template directory and record the outcome.
 
-        An entry becomes a template only when it holds a case-sensitively named,
-        non-symlink ``template.json`` whose contents validate; every other
-        outcome appends an issue.  Symlinked directories are refused by
-        :meth:`_scan_root` before the target is touched, and a symlinked file is
-        refused here.  A name an earlier root already claimed is shadowed:
-        recorded as an issue and kept out of the catalogue, but retained among
-        the admissions so :meth:`find` can reach it.
+        Admits a directory only when it contains a case-sensitive, non-symlink
+        `template.json` that validates. Shadowed names are recorded as issues
+        and kept out of the catalogue but retained in `admitted`.
 
         Args:
-            root: The root the entry was found under.
-            entry: The candidate template directory.
-            templates: Catalogue accumulator shared across roots.
-            admitted: Every-admission accumulator shared across roots.
-            issues: Issue accumulator shared across roots.
-            claimed: Template names already taken by an earlier root, mapped to
-                a string identifying the winning root.
+            root: Root containing the entry.
+            entry: Candidate template directory.
+            templates: Catalogue accumulator.
+            admitted: Accumulator of all admitted templates.
+            issues: Issue accumulator.
+            claimed: Names already claimed by earlier roots, mapped to a root
+                identifier.
         """
         template_json = self._locate_template_file(entry, issues)
         if template_json is None:

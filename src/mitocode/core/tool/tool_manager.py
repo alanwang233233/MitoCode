@@ -82,32 +82,17 @@ def _normalize_input_schema(raw: Any) -> Dict[str, Any]:
 
 
 def _make_invoke(client: "McpClient", upstream_name: str) -> Callable:
-    """Build the async callable that dispatches one MCP tool.
+    """Return an async callable that dispatches one MCP tool.
 
-    The client and the upstream tool name are captured in the closure, so the
-    generated callable takes ``**kwargs`` and nothing else.  Two earlier shapes
-    were wrong and must not come back:
-
-    * Binding them as default arguments — ``async def _invoke(_client=client,
-      _tool_name=tool.name, **kwargs)`` — puts them in the *same* namespace as
-      the model's keyword arguments.  A server tool advertising an argument
-      literally named ``_client`` or ``_tool_name`` then binds over the captured
-      values, and ``_tool_name`` in particular silently redirects the call to a
-      different tool on that server, bypassing the name-collision guard that
-      ``register_mcp_client`` relies on.
-    * Closing over the loop variables directly would route every tool registered
-      from one catalogue to whichever tool happened to come last.
-
-    A closure factory gives the isolation the default arguments were reaching
-    for without exposing either value as a keyword.
+    Captures *client* and *upstream_name* in a closure so the returned callable
+    accepts only ``**kwargs`` and model arguments cannot shadow them.
 
     Args:
-        client: The connected MCP client to dispatch through.
-        upstream_name: The tool's name *on the server*, which is not the
-            namespaced name MitoCode registers it under.
+        client: Connected MCP client to dispatch through.
+        upstream_name: Tool name on the server.
 
     Returns:
-        An async callable forwarding its keyword arguments to that one tool.
+        An async callable forwarding keyword arguments to that tool.
     """
 
     async def _invoke(**kwargs):
@@ -340,21 +325,18 @@ class ToolManager:
         display_action: Optional[str] = None,
         display_param: Optional[str] = None,
     ):
-        """Decorator that registers the wrapped function as a tool.
+        """Return a decorator that registers the wrapped function as a tool.
 
         Args:
-            name: Tool name used in schemas and dispatch.  Defaults to
-                the wrapped function's ``__name__``.
+            name: Tool name used in schemas and dispatch. Defaults to the
+                wrapped function's ``__name__``.
             human_doc: Human-readable description for UI purposes.
-            agent_doc: Description sent to the LLM in tool schemas.
-                Defaults to *human_doc* if not provided.
-            parameters_schema: JSON Schema of accepted arguments.
-                Defaults to one derived from the function's type
-                annotations.
-            display_action: Optional action key used by the TUI for
-                styling the tool invocation.
-            display_param: Parameter whose value should be highlighted
-                in the TUI.
+            agent_doc: Description sent to the LLM in tool schemas. Defaults
+                to *human_doc* if not provided.
+            parameters_schema: JSON Schema of accepted arguments. Defaults to
+                one derived from the function's type annotations.
+            display_action: Optional action key used by the TUI for styling.
+            display_param: Parameter whose value is highlighted in the TUI.
 
         Returns:
             A decorator that registers the function and returns it unchanged.
@@ -385,25 +367,31 @@ class ToolManager:
         display_action: Optional[str] = None,
         display_param: Optional[str] = None,
     ) -> ToolSpec:
-        """Build a :class:`ToolSpec` from *func* and store it under its name.
+        """Build a `ToolSpec` from *func* and store it under its name.
 
-        Explicit arguments take precedence over metadata attached by
-        :func:`declare_tool`, which in turn takes precedence over the
-        function's own name and docstring.
+        Explicit arguments take precedence over `declare_tool` metadata, which
+        takes precedence over the function's name and docstring. If
+        *parameters_schema* is supplied it is used verbatim instead of being
+        derived from annotations.
 
-        ``parameters_schema`` is needed for arguments that cannot be read off
-        a signature — an MCP server advertises its own JSON Schema — so when it
-        is supplied it is used verbatim instead of being derived.  Annotation
-        inference is the last resort.  Between the two sits a third source, a
-        ``parameters_schema`` key in the ``declare_tool`` metadata, which
-        :func:`declare_tool` publishes no argument for: only a caller writing
-        ``func.__mitocode_tool_meta__["parameters_schema"]`` directly can set
-        it.  It is honoured when present and non-``None``, like the explicit
-        argument — an empty dict is a schema that declares no arguments, not an
-        absent one — but it is not part of the public surface.
+        Args:
+            func: Callable implementing the tool.
+            name: Tool name; defaults to metadata or ``func.__name__``.
+            human_doc: Human-facing description; defaults to metadata or the
+                function's docstring.
+            agent_doc: Agent-facing description; defaults to metadata or
+                *human_doc*.
+            parameters_schema: JSON Schema of accepted arguments; defaults to
+                one derived from *func*'s annotations.
+            display_action: Optional action key used by the TUI for styling.
+            display_param: Parameter whose value is highlighted in the TUI.
 
         Returns:
-            The registered :class:`ToolSpec`.
+            The registered `ToolSpec`.
+
+        Raises:
+            MitoCodeToolDefinitionError: If annotation-derived schema
+                generation fails.
         """
         meta = getattr(func, "__mitocode_tool_meta__", {})
         if parameters_schema is None:
@@ -458,42 +446,18 @@ class ToolManager:
         return f"{MCP_TOOL_PREFIX}{server_name}{MCP_TOOL_SEPARATOR}{tool_name}"
 
     def register_mcp_client(self, client: "McpClient") -> List[ToolSpec]:
-        """Register every tool an MCP client has discovered.
+        """Register every tool discovered by a connected MCP client.
 
-        The client must already be connected so that its cached tool catalogue
-        is populated.  A tool whose composed name is already taken is skipped
-        with a warning rather than overwriting the existing registration.
-
-        Registration is all-or-nothing.  Every tool is read, normalised and
-        composed first, and ``self._tools`` is not touched until the whole
-        catalogue has survived that pass, because a caller can only ever
-        reclaim what it was told it registered: a catalogue whose later entry
-        is malformed would otherwise leave its healthy predecessors published,
-        unreported, and therefore removable by nobody.
-
-        Publishing afterwards cannot itself fail for these inputs -- the name
-        is an f-string result, so it is always hashable, and the docs and
-        schema were normalised in the first pass -- which is what makes the
-        single pass sufficient rather than a prefix of a wider one.  If
-        :meth:`register` ever grows a step that can raise, this needs a
-        rollback as well.
-
-        The composed name is emitted straight into :meth:`tool_schemas`, so it
-        has to survive whatever the model API does with a function name.  The
-        usual constraint is ``^[a-zA-Z0-9_-]{1,64}$``: the namespace prefix and
-        separator are already within that character set, but the *length* is
-        the server author's and the tool author's to spend, and a long server
-        name plus a long tool name can exceed 64 characters.  Nothing here
-        fails such a tool — the name is not truncated, because a truncated name
-        is a different tool — but a warning says what the provider will say
-        later, when the whole request is rejected for a name this harness
-        composed.
+        The client must already be connected so its tool catalogue is populated.
+        Tools whose composed name is already registered are skipped with a
+        warning. Names longer than `MAX_TOOL_NAME_LENGTH` are registered with a
+        warning. Failure while preparing the catalogue registers nothing.
 
         Args:
-            client: A connected MCP client exposing ``server_name`` and ``tools``.
+            client: Connected MCP client exposing ``server_name`` and ``tools``.
 
         Returns:
-            The specs that were successfully registered, in discovery order.
+            The registered `ToolSpec` objects, in discovery order.
         """
         prepared: List[Dict[str, Any]] = []
         claimed: Set[str] = set()

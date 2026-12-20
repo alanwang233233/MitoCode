@@ -1,40 +1,9 @@
-"""Interactive approval for the MitoCode command line interface.
+"""Interactive approval prompts for the MitoCode command line interface.
 
-The backend's built-in tools only consult an approver when an operation escapes
-the workspace root, so this module is the one place where a human is asked
-"really?".  It implements the two-method-free :class:`Approver` protocol
-(``async request(req) -> ApprovalDecision``) on top of the duck-typed
-:class:`mitocode.cli.ui.CliUI` surface.
-
-Four decisions shape the implementation.
-
-**Policy first, dialog second.** :class:`ApprovalPolicy` mirrors the
-``--permission-mode`` values verbatim, so ``CliArgs.permission_mode`` can be
-passed straight in and the enum comparison still works.  ``allow`` and ``deny``
-answer without touching the UI at all.
-
-**The panel is the prompt message.** ``CliUI`` deliberately exposes no
-"print a panel" method: everything that must appear above the input line is a
-prompt message, which prompt_toolkit prints and then continues into the input
-line.  :func:`format_permission_prompt` therefore composes the action, the
-detail (verbatim — a truncated command is an unanswerable question) and the
-reason into one multi-line message ending with :data:`PERMISSION_PROMPT`.
-
-**One dialog at a time, and the cache is re-read inside the lock.** Two agents
-can request approval concurrently, and both may arrive after a different
-request has already been answered ``always``.  The lock serialises the dialogs;
-re-checking the cache after acquiring it is what stops the second request from
-asking about something the first one just approved.
-
-**The detail never reaches the log.** The detail may be a command line carrying
-a bearer token, so only the action and the reason are logged, at debug level.
-The same reasoning narrows the "you are typing" notice to the action alone.
-
-A refusal is a returned :class:`ApprovalDecision`, never an exception: the tool
-call site turns ``DENY`` into a string the model can react to, while a raised
-exception would abort the turn.  ``Ctrl+C`` and ``Ctrl+D`` inside the dialog are
-converted to ``DENY`` for the same reason — an approval prompt must not be able
-to cancel a turn.
+`CliApprover` enforces the configured `ApprovalPolicy`, asks the terminal user
+about operations that need permission, and caches session-wide "always"
+answers. Refusals are returned as `ApprovalDecision.DENY` rather than raised,
+and request details are never logged.
 """
 
 # Ellipsis bodies are required by typing and flagged by pylint below; keep both.

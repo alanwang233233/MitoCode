@@ -1,28 +1,8 @@
-"""Everything a built-in tool needs from the world, in one place.
+"""Shared context and output helpers for built-in tools.
 
-A tool function is registered as a bare coroutine and later called with
-nothing but its model-supplied arguments, so the workspace it may touch, the
-policy that may veto an escape, and the registry that tracks detached calls
-have nowhere to arrive from.  :class:`ToolContext` is that somewhere: it is
-built once at registration, handed to :func:`set_current`, and read back
-inside each tool body by :func:`current`.
-
-The context is process-wide rather than per-call, and that is a deliberate
-trade.  Threading it through every tool signature would mean every tool
-declares a first parameter that the model must never be asked to fill, and
-the thirteen tools in this package already take their arguments straight from
-the model's function call.  The cost is that the module-level default is
-global mutable state: a test that calls :func:`set_current` must reset it, or
-every later test inherits a context pointing at some other test's temporary
-directory.  :func:`set_current` therefore *replaces* the value rather than
-mutating it, so a leaked context cannot be reshaped by whoever finds it, and
-:func:`current` lazily creates and caches a default so a tool invoked with no
-registration at all still works instead of raising ``AttributeError`` on
-``None``.
-
-:class:`~mitocode.core.tool.builtin.errors.tool_boundary` is the only other
-thing every tool shares, and it lives in :mod:`errors` because it is about
-failure, not about state.
+`ToolContext` carries the workspace, approver, and registries a tool needs;
+`set_current` and `current` manage the process-wide context, and `clamp`
+truncates oversized tool output.
 """
 
 from __future__ import annotations
@@ -68,65 +48,23 @@ current_agent_id: ContextVar[int] = ContextVar(
 
 @dataclass
 class ToolContext:
-    """The state every built-in tool reads instead of reaching for globals.
+    """State every built-in tool reads instead of using globals.
 
     Attributes:
-        workspace: The workspace whose root bounds every path tool.  ``None``
-            means no boundary at all -- ``root()`` falls back to the process
-            working directory and the approver is never consulted, because
-            there is no root to escape from.  It is optional so a context can
-            be built in a test or a smoke script without a workspace on disk.
-        tool_manager: The registry the agent tools use to discover sibling
-            agents' tools.  ``None`` until :func:`register_builtin_tools`
-            installs it, which is why an agent tool must report a missing
-            orchestrator rather than dereference it.
-        approver: The policy consulted when an operation escapes the root.
-            Defaults to :class:`~mitocode.core.tool.builtin.approval.AlwaysAllow`,
-            the shipped permissive policy; a TUI dialog is a drop-in
-            replacement.  Constructed per instance rather than shared, so a
-            stateful approver added later cannot leak state between contexts.
-        asker: The object an interactive session uses to put questions to the
-            user, or ``None`` when there is no user to ask.  ``None`` means
-            exactly that -- the gap is empty rather than filled by a stand-in
-            that always says it does not know -- and the question tool reports
-            it in prose so the model proceeds on its own judgement instead of
-            mistaking a wiring gap for a user declining to answer.  ``None``
-            keeps a background run, an unwired TUI and a unit test honest
-            about having nobody at the other end.
-        orchestrator: Duck-typed handle used to spawn and message sub-agents.
-            ``Any`` rather than a concrete class: the built-in tools must not
-            import the agent package, which would invert the one-way
-            dependency ``tool_manager -> agent_session``.  It is attached after
-            construction by :meth:`attach_orchestrator`.
-        skills_manager: Duck-typed handle to the
-            :class:`~mitocode.core.skills.skills_manager.SkillsManager` the
-            ``Skill`` tool serves bodies from, or ``None`` when the runner
-            has no skills feature -- which that tool reports in prose rather
-            than dereferencing.  ``Any`` rather than a concrete class, like
-            ``orchestrator``: the manager is discovered by the wiring layer
-            and this package stays independent of it.
-        template_manager: Duck-typed handle to the agent template catalogue the
-            ``Agent`` tool resolves its ``template`` argument against, or
-            ``None`` when the runner has no templates.  ``Any`` for the same
-            reason: the template package lives under ``core.agent``, and
-            importing it here would close the one-way dependency
-            ``tool_manager -> agent_session`` into a cycle.
-        background: Registry of detached calls.  A fresh instance per context,
-            built by ``default_factory`` rather than shared: handles are
-            process-wide strings, so two contexts sharing one registry would
-            let one agent collect or cancel the other's work.  The import of
-            :mod:`~mitocode.core.tool.builtin.background` is at module level
-            and therefore one-way -- that module imports *this* one only under
-            ``TYPE_CHECKING``.
-        max_output_chars: Soft ceiling on how much text a tool hands back to
-            the model.  Not a hard one -- ``clamp``'s marker is added on top
-            of the budget, so a clamped result can exceed it by the marker's
-            length.  Deliberately soft: truncating is always preferable to
-            dropping the request, and a model told a result was truncated can
-            ask for the rest.
-        max_sub_agent_depth: How many nested ``Agent`` calls are allowed.
-            Bounds the recursion that an agent asking for an agent asking for
-            an agent would otherwise create.
+        workspace: Workspace bounding every path tool, or `None` for no boundary
+            (the process working directory is used and the approver is skipped).
+        tool_manager: Registry used by agent tools to discover sibling agents'
+            tools, or `None` until `register_builtin_tools` installs it.
+        approver: Policy consulted when an operation escapes the workspace root.
+        asker: Object for asking the user questions, or `None` if unavailable.
+        orchestrator: Duck-typed handle for spawning and messaging sub-agents.
+        skills_manager: Duck-typed skills manager, or `None` if unavailable.
+        template_manager: Duck-typed agent template manager, or `None` if
+            unavailable.
+        background: Registry of detached calls, unique to this context.
+        max_output_chars: Soft ceiling on tool output; `clamp`'s truncation marker
+            is added on top of the budget.
+        max_sub_agent_depth: Maximum number of nested `Agent` calls.
     """
 
     workspace: Optional[Workspace] = None
@@ -235,26 +173,16 @@ def current() -> ToolContext:
 def clamp(text: str, limit: int) -> str:
     """Shorten *text* to roughly *limit* characters, keeping both ends.
 
-    Head-only truncation is the wrong shape for tool output.  What a model
-    loses first is the context that makes the rest interpretable -- the
-    command that produced the output, the filename whose contents follow, the
-    error whose tail names the line number -- and it loses the tail, which is
-    where the conclusion of a long log or the final line of a file actually
-    is.  Keeping half at each end preserves both the framing and the payoff,
-    and the marker between them states plainly that the middle is gone, so the
-    model narrows its next request instead of assuming it saw everything.
-
     Args:
-        text: The text to shorten.  Returned unchanged when it already fits.
-        limit: The character budget for the kept head and tail combined.
+        text: The text to shorten; returned unchanged when it fits.
+        limit: Character budget for the kept head and tail combined.
 
     Returns:
-        *text* itself when ``len(text) <= limit``.  Otherwise the first
-        ``limit // 2`` characters, a ``"[truncated: N characters omitted]"``
-        marker, and the final ``limit - limit // 2`` characters.  The marker
-        is added *on top of* the budget, so the result can exceed *limit* by
-        the marker's length; ``limit`` bounds payload, not output size.  A
-        non-positive *limit* yields the marker alone.
+        `text` unchanged when `len(text) <= limit`. Otherwise the first
+        `limit // 2` characters, a `"[truncated: N characters omitted]"` marker,
+        and the final `limit - limit // 2` characters. The marker is added on top
+        of the budget, so the result can exceed `limit` by the marker's length. A
+        non-positive `limit` yields the marker alone.
     """
     limit = max(limit, 0)
     if len(text) <= limit:

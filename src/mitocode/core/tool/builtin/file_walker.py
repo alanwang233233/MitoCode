@@ -1,30 +1,7 @@
-"""The shared file-walking machinery behind the Glob and Grep tools.
+"""Shared file-walking utilities for the Glob and Grep tools.
 
-Split out of :mod:`~mitocode.core.tool.builtin.fs_tools`, which keeps the
-five file tools themselves.  This module holds what their walks share and
-nothing else: it registers no tools, and it imports nothing from
-``fs_tools`` -- the dependency points one way, from the tools down to the
-walker they enumerate through.
-
-Three pieces live here:
-
-* the minimal gitignore matcher, :class:`_Ignore` loaded by
-  :func:`_load_ignore` -- minimal by design and documented as such: one
-  ``.gitignore`` at the walk root, per-line :func:`fnmatch.fnmatch`
-  matching, ``!`` negation with last match winning, and nothing more;
-* :func:`_iter_files`, the sorted walker.  Its containment comparison
-  scopes what the walk *enumerates* -- it can only omit a candidate, never
-  operate outside one -- so it is walk scoping, not a verdict on a
-  requested path.  The ruling that
-  :func:`~mitocode.core.tool.builtin.paths.resolve` is the sole authority
-  on a requested path, and the asymmetry that follows for Glob and Grep,
-  is stated in the fs_tools module docstring and in :func:`_iter_files`'s
-  own;
-* :func:`_is_binary`, the NUL-byte sniff, with :data:`BINARY_SNIFF_BYTES`
-  -- the prefix length it and fs_tools' grep share -- plus
-  :func:`_rel_posix`, the relative-path renderer the walk uses for
-  gitignore matching and fs_tools imports back for rendering paths in
-  output and error messages.
+Provides the minimal `.gitignore` matcher `_Ignore`, the sorted walker
+`_iter_files`, and binary-detection and path-rendering helpers.
 """
 
 import os
@@ -48,20 +25,15 @@ IgnoreRule = Tuple[str, bool]
 
 
 class _Ignore:  # pylint: disable=too-few-public-methods
-    """The minimal gitignore matcher shared by Glob and Grep.
+    """Minimal `.gitignore` matcher shared by Glob and Grep.
 
-    Holds ``(pattern, negated)`` pairs loaded from a single ``.gitignore`` at
-    a walk root, matched with :func:`fnmatch.fnmatch` against the basename
-    for bare patterns and against the relative posix path for patterns
-    containing ``/``.  *Not* gitignore semantics: no nested files, no
-    ``**``, no directory-only rules, no anchoring.
+    Holds `(pattern, negated)` pairs from a single `.gitignore` at a walk root.
+    Bare patterns match basenames; patterns containing `/` match the relative
+    posix path. Supports no nested files, `**`, directory-only rules, or
+    anchoring.
 
     Attributes:
-        prune_hidden_dirs: Whether dot-directories are pruned during the
-            walk.  True by default -- the minimal reading skips them -- and
-            cleared when the caller's own pattern starts with a dot, which is
-            the one signal that the model is deliberately asking about
-            hidden files.
+        prune_hidden_dirs: Whether dot-directories are pruned during the walk.
     """
 
     def __init__(
@@ -90,23 +62,18 @@ class _Ignore:  # pylint: disable=too-few-public-methods
         return _Ignore(self._patterns, prune_hidden_dirs=False)
 
     def excludes(self, rel_path: str, name: str) -> bool:
-        """Decide whether a path is excluded, the last matching rule winning.
+        """Return whether a path is excluded, with the last matching rule winning.
 
-        Last-match-wins is what makes negation usable: for ``*.log`` followed
-        by ``!keep.log``, a candidate named ``keep.log`` is matched by both
-        rules in order and the negated one, being last, decides.  A pattern
-        containing ``/`` is matched against the relative path; bare patterns
-        match the basename, so ``*.log`` matches at any depth.
+        A pattern containing `/` is matched against `rel_path`; a bare pattern is
+        matched against `name`.
 
         Args:
-            rel_path: The candidate's path relative to the walk root, in
-                posix form (``src/a.py``).  Only consulted for patterns that
-                contain a slash.
-            name: The candidate's basename (``a.py``).
+            rel_path: Candidate path relative to the walk root, in posix form.
+            name: Candidate basename.
 
         Returns:
-            True when the last matching rule excludes the candidate, False
-            when no rule matches or the last match negates the exclusion.
+            True when the last matching rule excludes the candidate, False when no
+            rule matches or the last match is negated.
         """
         excluded = False
         for pattern, negated in self._patterns:
@@ -120,20 +87,16 @@ class _Ignore:  # pylint: disable=too-few-public-methods
 
 
 def _load_ignore(root: Path) -> _Ignore:
-    """Parse the ``.gitignore`` at *root*, or return an empty matcher.
+    """Parse the `.gitignore` at *root*, or return an empty matcher.
 
-    Only the file at the walk root is read; nested ``.gitignore`` files are
-    part of full gitignore semantics and are deliberately not supported.
-    Blank lines and ``#`` comments are skipped, a leading ``!`` marks the
-    rule as a negation, and any read failure yields the empty matcher: the
-    walk proceeds unfiltered rather than failing over an optional hint file.
+    Only the root `.gitignore` is read. Blank lines and `#` comments are skipped;
+    a leading `!` marks a negation. Read failures yield an empty matcher.
 
     Args:
-        root: The walk root whose ``.gitignore`` should be loaded -- the
-            workspace root itself for the common ``path="."`` requests.
+        root: Walk root whose `.gitignore` should be loaded.
 
     Returns:
-        An :class:`_Ignore` with one rule per meaningful line, in file order.
+        An `_Ignore` with one rule per meaningful line, in file order.
     """
     rules: List[IgnoreRule] = []
     try:
@@ -157,21 +120,15 @@ def _load_ignore(root: Path) -> _Ignore:
 
 
 def _is_binary(data: bytes) -> bool:
-    """Report whether *data* looks binary: a NUL byte in the first 8 KiB.
-
-    A NUL byte is the cheapest reliable signal: every text encoding a
-    workspace file is likely to use never produces one, while virtually
-    every binary format contains them early.  Encoding heuristics are
-    deliberately not attempted; they misfire, and treating compressed or
-    encrypted files as binary is correct anyway.
+    """Report whether *data* is binary, detected by a NUL byte.
 
     Args:
-        data: The bytes to sniff.  Callers normally pass the first
-            :data:`BINARY_SNIFF_BYTES` bytes of a file, but any prefix works.
+        data: Bytes to sniff, normally the first `BINARY_SNIFF_BYTES` bytes of a
+            file.
 
     Returns:
-        True when ``b"\\x00"`` appears within the sniffed prefix, False
-        otherwise.
+        True when `b"\\x00"` appears within the first `BINARY_SNIFF_BYTES` bytes,
+        False otherwise.
     """
     return b"\x00" in data[:BINARY_SNIFF_BYTES]
 
@@ -201,40 +158,20 @@ def _rel_posix(path: Path, root: Path) -> str:
 
 
 def _iter_files(root: Path, ignore: _Ignore) -> Iterator[Path]:
-    """Yield every regular file under *root* the minimal gitignore allows.
+    """Yield every regular file under *root* allowed by *ignore*, sorted.
 
-    The shared walker behind Glob and Grep.  Sorted, so both tools present
-    deterministic output no matter how the filesystem orders its entries.
-    ``.git``, ``.hg``, ``.svn`` and ``__pycache__`` are never entered;
-    dot-directories are pruned unless *ignore* says otherwise; a directory
-    symlink is never descended into -- ``os.walk`` runs with
-    ``followlinks=False`` -- so the walk never leaves the tree it was
-    pointed at.
-
-    Every yielded candidate is re-checked for containment after
-    :meth:`pathlib.Path.resolve`: a file symlink that points outside the
-    walk root resolves outside and is skipped, because the walk enumerates
-    the tree rooted at *root* and nothing beyond it.  That scopes what the
-    walk reports; it is not a verdict on the requested path, which belongs
-    to :func:`~mitocode.core.tool.builtin.paths.resolve` alone.  Candidates
-    that are not regular files -- broken symlinks, fifos, devices -- are
-    skipped too, which keeps Grep from blocking forever on a named pipe.
+    Skips `.git`, `.hg`, `.svn`, and `__pycache__`; prunes dot-directories unless
+    *ignore* says otherwise; never follows directory symlinks. Files whose
+    resolved path escapes *root* and non-regular files are skipped. The walk
+    completes before the iterator is returned.
 
     Args:
-        root: The directory to walk, normally a resolved absolute path from
-            :func:`resolve`.
-        ignore: The matcher from :func:`_load_ignore`, possibly adjusted for
-            hidden directories by the caller.
+        root: Directory to walk, normally a resolved absolute path.
+        ignore: Matcher from `_load_ignore`, optionally adjusted for hidden
+            directories.
 
     Returns:
-        An iterator over the files, sorted by path.  The walk completes
-        before the iterator is returned; the tools call this inside
-        :func:`asyncio.to_thread`, so the eager walk runs off the loop.
-
-    Raises:
-        Nothing is expected: ``os.walk`` with the default error handler
-        ignores unreadable directories, and every per-candidate call is
-        guarded.
+        An iterator over matching files, sorted by path.
     """
     try:
         boundary = root.resolve()

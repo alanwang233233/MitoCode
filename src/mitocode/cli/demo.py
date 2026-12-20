@@ -1,13 +1,8 @@
-"""Read-only ``/demo`` playback of a saved or in-memory session.
+"""Read-only `/demo` playback of a saved or in-memory session.
 
-The demo rebuilds the picture from a session's message blocks with synthetic
-pacing: it never calls the orchestrator, never writes into the session and
-never touches the CLI's counters.  Pacing is controlled by
-:class:`DemoControls` (speed, pause, quit), keys come from a
-:class:`KeySource` (:class:`TerminalKeySource` live, :class:`FakeKeySource` in
-tests) and :class:`DemoPlayer` drives the loop.  Assistant text goes through
-the same markdown renderer as a live turn, and :func:`render_session_history`
-echoes a restored session's transcript through the same pipeline.
+`DemoPlayer` replays a session's message blocks with synthetic pacing and
+keyboard controls without calling the orchestrator or modifying the session.
+`render_session_history` prints a restored session's transcript instantly.
 """
 
 from __future__ import annotations
@@ -287,23 +282,16 @@ def render_session_history(
 ) -> None:
     """Print a restored session's history to the terminal at once.
 
-    A session restored at startup is live in memory but invisible: the fresh
-    terminal shows only the banner, so the user has no idea what the
-    conversation was about.  This renders the same picture :class:`DemoPlayer`
-    would draw -- users, assistant answers with their reasoning, tool calls
-    and results -- but instantly, with no key handling and no pacing.
-
-    Read-only by the same rules as the demo: ``system`` blocks and unfinished
-    tool calls are skipped, nothing calls the orchestrator, nothing writes
-    into the session and no counter is touched.
+    Read-only: `system` blocks and unfinished tool calls are skipped, and no
+    orchestrator, session, or counter is modified.
 
     Args:
-        ui: Terminal surface; its ``console`` receives the transcript and
-            ``note`` prints the header.
-        session: Object exposing ``messages``; only read, never written.
+        ui: Terminal surface; its `console` receives the transcript and `note`
+            prints the header.
+        session: Object exposing `messages`; only read, never written.
         title: Session title shown in the header note.
-        tool_manager: Optional registry consulted for ``display_param``.
-        root: Workspace root used to relativise paths; defaults to ``.``.
+        tool_manager: Optional registry consulted for `display_param`.
+        root: Workspace root used to relativise paths; defaults to `.`.
     """
     blocks = list(getattr(session, "messages", None) or [])
     ui.note(f'Restored · "{title}" · {len(blocks)} message blocks')
@@ -434,17 +422,10 @@ class DemoPlayer:
     async def run(self) -> None:
         """Play the session history, then wait for a key before returning.
 
-        Blocks are rendered in order; ``system`` blocks and unfinished tool
-        calls are skipped. When playback ends -- naturally or via
-        ``q``/``esc``/``ctrl+c`` -- the terminal holds the last frame behind a
-        "press any key" prompt, so the user decides when the console returns
-        to the prompt. The key source is closed exactly once so the terminal
-        leaves raw mode.
-
-        The close happens in a ``finally``: the key source installs the raw
-        terminal attributes, and only closing them restores the user's shell.
-        A rendering failure or a cancellation would otherwise leave the
-        terminal without an echo and with a dead Ctrl+C.
+        Blocks are rendered in order; `system` blocks and unfinished tool calls
+        are skipped. When playback ends or is quit, the terminal holds the last
+        frame behind a "press any key" prompt. The key source is closed in a
+        `finally` so raw terminal mode is always restored.
 
         Raises:
             asyncio.CancelledError: When the playback task is cancelled.

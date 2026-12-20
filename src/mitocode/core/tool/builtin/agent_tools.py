@@ -1,85 +1,8 @@
-"""The three tools that let an agent create and observe other agents.
+"""Tools for spawning, listing, and querying sub-agents.
 
-``Agent`` spawns a sub-agent and hands it a prompt, ``ListAgent`` renders the
-agent tree as text, and ``QueryAgent`` answers one question about one agent
-without handing back its whole transcript.  Together they are the substrate
-multi-agent orchestration is built on, and every design decision below exists
-because of how the orchestrator actually behaves rather than because of how it
-would be pleasant to use.
-
-**Nothing here imports the agent package at runtime.**  ``agent_session``
-imports ``tool_manager``, so the dependency between the two packages is
-one-way — ``tool_manager -> agent_session`` — and a runtime import back into
-``agent_orchestrator``, ``agent_session`` or ``agent_state`` from the tool
-package would close that into a cycle.  ``TYPE_CHECKING`` is not enough on its
-own because some of the values are needed at *runtime*: a session's lifecycle
-state is read as ``session.state.value`` and compared against a string literal
-here, and the message blocks are private types of ``agent_session`` that cannot
-be ``isinstance``-checked without importing them.  So the orchestrator is
-duck-typed, ``AgentState`` is compared by value, and message blocks are
-recognised by the ``role`` / ``message`` attributes they carry.  This is the
-same constraint :mod:`~mitocode.core.tool.builtin.delivery_gate` documents, and
-it is the same reason its ``RUNNING_STATE_VALUE`` is a duplicated literal.
-
-**``Agent`` does not wait for the answer, and that is not an oversight.**
-:meth:`~mitocode.core.agent.agent_orchestrator.AgentOrchestrator.send_message`
-appends the prompt, marks the session running and returns the child's
-``asyncio.Task``; awaiting that task here would hold the parent's turn for the
-child's entire run.  Since a child may itself call ``Agent``, that wait is not
-bounded by anything the parent can see, and the parent would be unable to do
-anything else — including the ``QueryAgent`` calls it would need in order to
-find out what it is waiting for.  So ``Agent`` creates, sends, and returns the
-new id immediately, and the agent that wants the answer asks for it later.
-
-**A missing orchestrator is a call-time error, not a registration-time one.**
-The three tools are registered before any agent exists — there is nothing to
-attach yet at that point — so refusing to register them would break every
-setup that builds its tool registry ahead of its orchestrator.  The failure is
-therefore detected by :func:`require_orchestrator` at the moment a tool is
-actually used and answered with :data:`NO_ORCHESTRATOR`, a plain
-``"Error: ..."`` sentence naming what is missing and what fixes it.  It is
-*returned* rather than raised on purpose: the boundary renders every escaped
-exception as ``"Error: <TypeName>: <message>"``, and an internal class name is
-not a sentence the model can act on.  The boundary keeps that format for the
-genuinely unexpected exceptions it is there to catch.
-
-**A sub-agent inherits its parent's provider.**  A user who selected a model
-for this conversation selected it for the work, and a sub-agent that quietly
-fell back to the orchestrator default would silently run the whole delegation
-on a different model.  The one case that genuinely has no provider to inherit —
-a call made with no agent turn behind it at all — passes ``None``, which is not
-the same thing: ``None`` is what tells
-:meth:`~mitocode.core.agent.agent_orchestrator.AgentOrchestrator.create_session`
-to use its own default.
-
-**Depth is capped, and the cap counts ancestors.**  With ``parent_id`` chained
-correctly, a model can fork without limit: each child can spawn its own
-children, and each of those can too.  :func:`depth_of` walks the parent chain
-up through ``get_session`` and refuses a spawn whose parent is already at
-``ToolContext.max_sub_agent_depth``.  The walk keeps the ids it has visited,
-so a malformed chain — a cycle, which nothing in this repository prevents and
-which would otherwise spin forever — terminates instead of hanging the turn.
-The cap alone is not enough, because ``parent_id`` is model-visible: a deep
-agent could name a shallow ancestor and keep forking from there.  So a spawn
-under an explicit parent is additionally confined to the caller's own subtree
-(:func:`_within_caller_subtree`), which walks the same chain with the same
-cycle guard and answers whether it lands on the caller.
-
-**A name is always something the tree can render.**  ``AgentNode`` draws
-whatever ``name`` holds, so an empty one is a blank node in the TUI with
-nothing for the human to click.  ``name`` is therefore the first line of the
-description truncated to :data:`MAX_NAME_CHARS` characters, falling back to
-``sub-<id>`` when the description has no first line to take.
-
-**A template is resolved here, not by the orchestrator.**  The name the model
-passes is looked up in the catalogue hanging off the tool context, and the
-resolved template object -- not the raw blocks, and not the name -- is what
-reaches ``create_session``.  That keeps two things true at once: the agent
-package never reads a template root (the wiring layer decides which directories
-exist), and an unknown name fails here with the list of names that do exist,
-before a session is allocated.  A template that is absent from the call is
-absent from the ``create_session`` call too, so an orchestrator that knows
-nothing about templates keeps working.
+``Agent`` creates a sub-agent and sends it a prompt, ``ListAgent`` renders the
+agent tree as text, and ``QueryAgent`` reports one agent's state and last
+assistant message.
 """
 
 from __future__ import annotations
@@ -153,67 +76,29 @@ NO_TEMPLATE_MANAGER = (
 
 
 def require_orchestrator(ctx: ToolContext) -> Optional[Any]:
-    """Return the orchestrator on *ctx*, or ``None`` when none is attached.
-
-    **This does not raise, and that is deliberate.**  The absent orchestrator is
-    an anticipated configuration state — it is the *first* thing a user hits who
-    starts the app before wiring one up — not a crash.  Raising here would send
-    it through :func:`~mitocode.core.tool.builtin.errors.tool_boundary`, which
-    renders every escaped exception as ``"Error: <TypeName>: <message>"``, so
-    the single most likely configuration mistake would read to the model as
-    ``Error: MitoCodeBuiltinToolError: ...``.  That names a Python class
-    instead of the problem, and tells the model nothing it can branch on.  So
-    the absence is *returned*, and each tool hands
-    :data:`NO_ORCHESTRATOR` back to the model as a plain sentence.  The
-    boundary keeps its type-name format, which is exactly right for the
-    genuinely unexpected exceptions it is there to catch.
-
-    Neither the registered agent tools nor this function can refuse the
-    situation outright: registration happens before any agent exists, so there
-    is nothing to attach at that point.
+    """Return the orchestrator attached to *ctx*, or ``None`` if absent.
 
     Args:
-        ctx: The context every built-in tool reads its world out of.  ``None``
-            is accepted and reads as "no orchestrator".
+        ctx: Tool context; ``None`` is accepted and treated as having none.
 
     Returns:
-        Whatever was attached as ``ctx.orchestrator``, or ``None``.  Returned
-        untyped on purpose: the agent package cannot be imported here, so the
-        surface this module actually uses — ``create_session``, ``get_session``,
-        ``get_tree_snapshot`` and ``send_message`` — is duck-typed rather than
-        checked.
+        The attached orchestrator, or ``None``. The result is duck-typed.
     """
     return getattr(ctx, "orchestrator", None) if ctx is not None else None
 
 
 def depth_of(ctx: ToolContext, agent_id: Optional[int]) -> int:
-    """Return how many ancestors *agent_id* has, walking up the parent chain.
+    """Return the number of ancestors of *agent_id*.
 
-    The count is the number of ``Agent`` calls already made to reach this
-    agent: the root has depth ``0``, its children ``1``, and so on.  It is
-    what :func:`spawn_agent` compares against
-    :attr:`~mitocode.core.tool.builtin.context.ToolContext.max_sub_agent_depth`
-    to decide whether a further nesting is allowed.
-
-    The walk is bounded by the set of ids it has already visited.  Nothing in
-    the orchestrator prevents a cycle — ``parent_id`` is set by whoever creates
-    a session, and a malformed or hand-built chain can point two agents at each
-    other — so without the guard this would spin forever inside a single tool
-    call and take the turn with it.  A cycle instead stops the walk, is logged,
-    and yields the depth reached so far.
+    Stops at a root, a missing session, or a cycle (which is logged). A missing
+    orchestrator or ``None`` agent id yields ``0``.
 
     Args:
-        ctx: The context supplying the orchestrator to walk through.  A
-            context with no orchestrator reports depth ``0`` rather than
-            raising, so this function stays answerable on its own.
-        agent_id: The agent to measure.  ``None`` — no owning turn — is depth
-            ``0``, because there is no chain to walk.
+        ctx: Tool context supplying the orchestrator.
+        agent_id: Agent to measure, or ``None``.
 
     Returns:
-        The number of ancestors found.  A ``parent_id`` pointing at a session
-        the orchestrator does not have ends the walk where it stops: the
-        chain is unreadable past that point and guessing further would be
-        inventing a depth.
+        Number of ancestors found.
     """
     orchestrator = getattr(ctx, "orchestrator", None) if ctx is not None else None
     if orchestrator is None or agent_id is None:
@@ -252,30 +137,16 @@ def depth_of(ctx: ToolContext, agent_id: Optional[int]) -> int:
 
 
 def _within_caller_subtree(orchestrator: Any, caller_id: int, agent_id: int) -> bool:
-    """Report whether *agent_id* is *caller_id* or one of its descendants.
-
-    The spawn-depth cap only means something if a deep agent cannot simply
-    name a shallow ancestor as its parent and keep forking from there.  This
-    walk is that second half of the rule: it climbs from *agent_id* through
-    the parent chain and answers whether the chain lands on *caller_id* —
-    which includes *agent_id* being the caller itself, the case an omitted
-    ``parent_id`` resolves to anyway.
-
-    The walk is bounded by the set of ids it has already visited, exactly as
-    :func:`depth_of` is: nothing in the orchestrator prevents a cycle in the
-    parent links, and an unguarded walk would spin inside a single tool call.
-    A cycle stops the walk, is logged, and answers False — an unprovable
-    parent is a refused parent.
+    """Return whether *agent_id* is *caller_id* or one of its descendants.
 
     Args:
-        orchestrator: The duck-typed handle exposing ``get_session``.
-        caller_id: The agent whose turn is making the spawn.  Never ``None``:
-            the caller filters the decision before this function is reached.
-        agent_id: The requested parent to check.
+        orchestrator: Object exposing ``get_session``.
+        caller_id: Agent making the spawn.
+        agent_id: Requested parent to check.
 
     Returns:
-        True when the climb from *agent_id* reaches *caller_id*, False when
-        the chain ends at a root, an unknown session, or a cycle first.
+        True when the parent chain reaches *caller_id*. False when it ends at
+        a root, an unknown session, or a cycle (which is logged).
     """
     seen = {agent_id}
     walking = agent_id
@@ -304,26 +175,18 @@ def _within_caller_subtree(orchestrator: Any, caller_id: int, agent_id: int) -> 
 
 
 def _derive_name(description: Any, agent_id: Optional[int]) -> str:
-    """Return the tree label for a sub-agent spawned from *description*.
+    """Return the tree label derived from *description*.
 
-    The first line is taken because a description is frequently a sentence or
-    two and only the first line describes the agent to a human scanning a tree;
-    it is truncated rather than wrapped because the tree draws one row per
-    agent and a wrapping name pushes the rest of the row off it.
+    Uses the first line clipped to `MAX_NAME_CHARS`, falling back to
+    ``sub-<agent_id>`` when there is no first line. Non-string input is treated
+    as absent.
 
     Args:
-        description: The description the model supplied.  Anything that is not
-            a ``str`` is treated as absent rather than measured, so a model
-            that sends the wrong type cannot crash name derivation.
-        agent_id: The new agent's id, or ``None`` when it is not known yet —
-            the id is allocated by the orchestrator, so the fallback name can
-            only be built after the session exists.  Passing ``None`` returns
-            an empty string, which the caller replaces once it knows the id.
+        description: Model-supplied description text.
+        agent_id: New agent's id, or ``None`` if not yet allocated.
 
     Returns:
-        The first line of *description* clipped to :data:`MAX_NAME_CHARS`
-        characters, or ``sub-<agent_id>`` when there is no first line and the
-        id is known.  Empty only when there is no first line *and* no id.
+        The label, or ``""`` when there is no first line and no id.
     """
     text = description.strip() if isinstance(description, str) else ""
     first_line = text.splitlines()[0].strip() if text else ""
@@ -402,42 +265,17 @@ def _field(entry: Any, key: str, default: Any = "") -> Any:
 
 
 def _last_assistant_message(session: Any) -> str:
-    """Return the text of the last assistant block *session* produced itself.
+    """Return the text of the last assistant message in *session*.
 
-    Scans ``session.messages`` backwards and stops at the **first** block whose
-    ``role`` is ``"assistant"``, not the first one with text in it.  Falling
-    through to an older block when the newest is empty would let the model read
-    a stale answer as a current one; reporting nothing is the honest answer
-    while a turn is still streaming.
-
-    Blocks a template seeded are skipped: ``from_template`` marks a prepared
-    turn replayed at spawn time, and reporting it as the agent's answer would
-    tell the model that delegated work is already done.  The attribute is read
-    with a default, so a session built before templates existed — or any other
-    object shaped like one — still answers.
-
-    This does not call
-    :meth:`~mitocode.core.agent.agent_session.AgentSession.build_standard_context`.
-    That method converts the *entire* transcript — every block, every tool
-    call, every tool result — into provider-shaped dicts, and this one question
-    needs at most one block.  On a long-running agent that is the difference
-    between a bounded read and a cost proportional to everything the agent has
-    ever done.
-
-    The blocks are private types of
-    :mod:`~mitocode.core.agent.agent_session` and cannot be ``isinstance``-
-    checked here without importing the agent package, so they are recognised by
-    the ``role`` and ``message`` attributes they carry.  A tool-call block has
-    no ``role`` at all and a tool-result block's ``role`` is ``"tool"``, so both
-    are skipped by the same comparison.
+    Scans ``session.messages`` backwards for the first block with role
+    ``"assistant"``, skipping template-seeded blocks. Returns ``""`` when none
+    exists or the message is unreadable.
 
     Args:
-        session: Whatever ``orchestrator.get_session`` returned.  Its
-            ``messages`` may be absent, empty, or hold any block shape.
+        session: Session-like object with an optional ``messages`` sequence.
 
     Returns:
-        The last assistant message's text, or an empty string when the session
-        has produced none yet or none is readable.
+        The last assistant message text, or ``""``.
     """
     messages = getattr(session, "messages", None)
     if not isinstance(messages, (list, tuple)):
@@ -527,45 +365,26 @@ async def spawn_agent(
 ) -> str:
     """Create a sub-agent, send it *prompt*, and return its id immediately.
 
-    This is the ``Agent`` tool.
-
-    Does **not** wait for the sub-agent's answer.  The prompt is appended, the
-    child starts its own turn on the same event loop, and this returns the new
-    id so the parent can carry on and ask :func:`query_agent` later.  Awaiting
-    the child's task instead would hold the parent's turn for the child's whole
-    run — unbounded, since a child may spawn children of its own — and would
-    take away the very tool the parent would need to check on it.
-
-    The child hangs off the calling agent by default.  A model that omitted
-    ``parent_id`` while running inside a sub-agent means "a child of me", and
-    leaving it unset would attach the new agent to the root instead, which
-    breaks the tree the TUI draws and the depth cap :func:`depth_of` enforces.
+    This is the ``Agent`` tool. The child runs in the background; use
+    `query_agent` to read its result later.
 
     Args:
-        description: What this agent is for.  Its first line becomes the tree
-            label; the whole string is kept as the session's description.
-        prompt: The task to hand the new agent.  Sent as its first user
-            message.
-        parent_id: The agent this one belongs under.  ``None`` means the agent
-            whose turn is running this call, and — with no agent turn running
-            at all — no parent, so the new agent is a root.  An **explicit**
-            parent must be the caller itself or inside the caller's subtree;
-            anything else is refused, because a deep agent naming a shallow
-            ancestor would step around the depth cap.  With no agent turn
-            running there is no subtree to check against, so the explicit
-            parent is honoured as given.
-        template: Optional template name from the templates section of the
-            caller's instructions.  The template's messages seed the new
-            session's history, so it starts with that context instead of only
-            the prompt.  An unknown name is refused with the available names
-            listed; omitting it gives the default persona and no seeded
-            context.
+        description: What the agent is for; its first line becomes the tree
+            label and the whole string is the session description.
+        prompt: Task sent to the new agent as its first user message.
+        parent_id: Parent agent id. ``None`` uses the calling agent, or no
+            parent when there is no calling turn. When a calling turn exists,
+            an explicit parent must be the caller or within its subtree; with
+            no calling turn, any existing parent is accepted. The depth cap
+            (`ToolContext.max_sub_agent_depth`) applies.
+        template: Optional template name. Its messages seed the new session's
+            history; an unknown name is refused with the available names
+            listed.
 
     Returns:
-        The new agent's id and name in one sentence.  Every failure is an
-        ``"Error: ..."`` string rather than an exception: an unknown parent, an
-        unknown template, a depth cap reached, or anything the orchestrator or
-        the boundary raises on the way.
+        A sentence with the new agent's id and name, or an ``"Error: ..."``
+        string on failure (missing orchestrator, unknown parent or template,
+        depth cap, or orchestrator error).
     """
     caller_id, ctx = current_agent_context()
     orchestrator = require_orchestrator(ctx)
@@ -701,24 +520,17 @@ async def list_agents() -> str:
 
 @tool_boundary
 async def query_agent(agent_id: int) -> str:
-    """Report one agent's identity, state and last assistant message.
+    """Report one agent's identity, state, and last assistant message.
 
-    This is ``QueryAgent``.  Answers one question about one agent — the usual
-    one being "did the thing I delegated actually finish?" — so it reads only
-    the last assistant block rather than the transcript.  See
-    :func:`_last_assistant_message` for why
-    :meth:`~mitocode.core.agent.agent_session.AgentSession.build_standard_context`
-    is not used here.
+    This is the ``QueryAgent`` tool.
 
     Args:
-        agent_id: Id of the agent to report on, as returned by
-            :func:`spawn_agent` or :func:`list_agents`.
+        agent_id: Id of the agent to report on.
 
     Returns:
-        The id, name, description, state and last assistant message.  An
-        ``"Error: ..."`` string for an unknown id or a missing orchestrator,
-        never an exception: a model asking about an agent that finished and was
-        cleaned up should read that it is gone, not watch the turn die.
+        The agent's id, name, description, state, and last assistant message.
+        Returns an ``"Error: ..."`` string for an unknown id or missing
+        orchestrator.
     """
     ctx = current()
     orchestrator = require_orchestrator(ctx)

@@ -63,16 +63,8 @@ _INLINE_PATTERN = re.compile(
 def display_path(raw: str, root: Path) -> str:
     """Show a filesystem path relative to the workspace root when possible.
 
-    ``~`` is expanded before the comparison, because the CLI reports real
-    locations while the user typed a shorthand. Paths that resolve to the root
-    itself become ``"."``; paths outside the workspace are returned as the
-    expanded absolute path, since pretending they are relative would be
-    misleading.
-
-    The path is rendered in the POSIX spelling, whatever the platform: the
-    same relative path has to read the same way in a transcript on every
-    machine, and :mod:`mitocode.core.tool.builtin.file_walker` already
-    renders its relative paths that way.
+    `~` is expanded before comparison; the root itself becomes `.`. Paths
+    outside the workspace are returned as the expanded absolute POSIX path.
 
     Args:
         raw: The path as supplied by the model or the user.
@@ -80,7 +72,7 @@ def display_path(raw: str, root: Path) -> str:
 
     Returns:
         A workspace-relative path, the unchanged relative path, or the expanded
-        absolute path when the target lives outside *root*.
+        absolute path when the target lives outside `root`.
     """
     if not raw:
         return ""
@@ -170,10 +162,9 @@ def param_for(
 ) -> str:
     """Return the plain-text parameter shown for a tool call.
 
-    Multi-line values collapse to their first line, ``Glob``/``Grep`` append
-    their search directory, and path-like values are shown relative to the
-    workspace root. Commands are deliberately kept verbatim: rewriting an
-    absolute executable path inside ``Bash`` would change the command.
+    Multi-line descriptions collapse to their first line, `Glob`/`Grep` append
+    their search directory, and path-like values are relativised to the
+    workspace root. Commands are kept verbatim.
 
     Args:
         name: Registered tool name.
@@ -182,7 +173,7 @@ def param_for(
         root: Workspace root used to relativise paths.
 
     Returns:
-        The parameter as one line of plain text, or ``""`` when there is none.
+        The parameter as one line of plain text, or `""` when there is none.
     """
     key = _parameter_key(name, args, display_param)
     if not key:
@@ -575,12 +566,11 @@ def format_result(
     root: Path,
     success: Optional[bool] = None,
 ) -> Text:
-    """Render a tool result preview, without the ``⎿`` gutter.
+    """Render a tool result preview, without the `⎿` gutter.
 
-    ``Edit`` summaries come from the call arguments because its tool output is
-    only a confirmation string; ``Write`` and ``Read`` collapse to counts;
-    ``Bash`` and every other tool show their output. A failed result is
-    preserved verbatim and styled as a failure so the user can act on it.
+    `Edit` summaries come from the call arguments, `Write` and `Read` collapse
+    to counts, and other tools show their output. Failed results are preserved
+    and styled as errors.
 
     Args:
         name: Registered tool name.
@@ -588,14 +578,12 @@ def format_result(
         result: Raw tool output.
         verbose: Disable truncation so the whole output is shown.
         root: Workspace root used to relativise paths.
-        success: The outcome the runtime decided on.  When it is given it is
-            authoritative; when it is ``None`` the outcome is inferred from
-            the ``error:`` prefix, which is all a caller with no runtime
-            verdict can go on.
+        success: Outcome decided by the runtime; when `None`, the outcome is
+            inferred from the `error:` prefix.
 
     Returns:
-        Styled text whose plain form is the preview the caller prints after the
-        result gutter. Continuation lines start with four spaces.
+        Styled text whose plain form is the preview printed after the result
+        gutter. Continuation lines start with four spaces.
     """
     raw = "" if result is None else str(result)
     stripped = raw.strip()

@@ -1,13 +1,8 @@
-"""Normalisation and validation of MCP server configuration entries.
+"""Parsing and validation of MCP server configuration entries.
 
-The Claude Desktop configuration shape — ``{"mcpServers": {"<name>": {...}}}``
-— is the accepted input format.  An entry with a ``url`` describes a remote
-server reached over Streamable HTTP; an entry with a ``command`` describes a
-local server launched as a subprocess and spoken to over stdio.
-
-This layer only normalises configuration.  It never touches the filesystem and
-never opens a connection: :meth:`McpServerConfig.build_transport` merely
-assembles the transport object that a later layer hands to a live client.
+Accepts the Claude Desktop ``{"mcpServers": {"<name>": {...}}}`` format, with
+either a ``url`` for remote Streamable HTTP servers or a ``command`` for local
+stdio servers. Normalisation performs no filesystem or network I/O.
 """
 
 from dataclasses import dataclass, field
@@ -42,17 +37,15 @@ class McpServerConfig:  # pylint: disable=too-many-instance-attributes
 
     Attributes:
         name: Unique server name used to namespace its tools.
-        kind: Which transport this server is reached over.
+        kind: Transport used to reach the server.
         url: Streamable HTTP endpoint; empty for stdio servers.
         command: Executable to launch; empty for HTTP servers.
         args: Command-line arguments passed to ``command``.
         env: Extra environment variables for the subprocess.
         cwd: Working directory for the subprocess.
-        headers: Extra HTTP headers, typically carrying a static token.
+        headers: Extra HTTP headers.
         timeout: Per-call timeout in seconds.
         connect_timeout: Seconds allowed for the connection handshake.
-            Generous by default because a cold ``npx -y`` start can take
-            tens of seconds.
         enabled: Whether the manager should attempt to connect.
     """
 
@@ -72,24 +65,22 @@ class McpServerConfig:  # pylint: disable=too-many-instance-attributes
     def parse(cls, name: str, raw: dict) -> "McpServerConfig":
         """Normalise one raw server entry into a validated configuration.
 
-        Every field is type-checked but only the ones that belong to the
-        resolved transport are meaningful; entries that carry a stray field for
-        the other transport are accepted and simply carried along, because
-        being lenient about shape keeps hand-written configuration usable.
+        Unknown fields are ignored. Known fields are validated even when the
+        selected transport does not use them.
 
         Args:
             name: Unique server name, normally the key of the ``mcpServers``
                 mapping.
-            raw: One server entry.  It must carry exactly one of ``url`` (a
-                remote server) or ``command`` (a local stdio server).
+            raw: One server entry containing exactly one of ``url`` or
+                ``command``.
 
         Returns:
             A frozen configuration with every field populated.
 
         Raises:
-            MitoCodeMcpConfigError: If ``name`` is blank or not a string, if
-                ``raw`` is not a mapping, if the transport selector is missing,
-                ambiguous or malformed, or if any optional field has the wrong
+            MitoCodeMcpConfigError: If ``name`` is blank or not a string,
+                ``raw`` is not a mapping, the transport selector is missing,
+                ambiguous or malformed, or any optional field has the wrong
                 type.
         """
         if not isinstance(name, str) or not name.strip():
@@ -339,25 +330,19 @@ def _read_str_list(name: str, raw: dict, key: str) -> List[str]:
 
 
 def _read_str_mapping(name: str, raw: dict, key: str) -> Dict[str, str]:
-    """Read an optional string-to-string mapping, defaulting to an empty dict.
-
-    Only the offending entry's *key* is ever reported, never the mapping and
-    never any of its values.  ``env`` and ``headers`` routinely carry
-    credentials, and exception messages end up in the TUI error pane and in
-    logs, so a rejected entry must not echo the token sitting next to the typo.
+    """Read an optional string-to-string mapping, defaulting to ``{}``.
 
     Args:
-        name: Name of the MCP server, used in the error message.
+        name: Name of the MCP server, used in error messages.
         raw: The raw server entry.
         key: The configuration key to read.
 
     Returns:
-        A copy of the field value, so later mutation of the caller's mapping
-        cannot reach the frozen configuration.
+        A copy of the mapping, so caller mutations cannot reach the config.
 
     Raises:
-        MitoCodeMcpConfigError: If the value is not a mapping of strings.  The
-            message names the field and the bad entry's key, but no values.
+        MitoCodeMcpConfigError: If the value is not a dict of strings. The
+            message names the field and offending key, never values.
     """
     value = raw.get(key, {})
     if not isinstance(value, dict):
@@ -377,13 +362,8 @@ def _read_str_mapping(name: str, raw: dict, key: str) -> Dict[str, str]:
 def _read_positive_number(name: str, raw: dict, key: str, default: float) -> float:
     """Read an optional strictly positive number field.
 
-    ``bool`` is rejected explicitly: it is a subclass of ``int`` in Python, and
-    ``timeout: true`` is a configuration mistake rather than a timeout of 1.
-    The comparison is spelled ``not value > 0`` rather than ``value <= 0`` so a
-    NaN timeout is rejected too — it is not greater than zero.
-
     Args:
-        name: Name of the MCP server, used in the error message.
+        name: Name of the MCP server, used in error messages.
         raw: The raw server entry.
         key: The configuration key to read.
         default: Value used when the key is absent.
@@ -392,8 +372,8 @@ def _read_positive_number(name: str, raw: dict, key: str, default: float) -> flo
         The field value as a float.
 
     Raises:
-        MitoCodeMcpConfigError: If the value is a boolean, is not a number, or
-            is not greater than zero.
+        MitoCodeMcpConfigError: If the value is a boolean, not a number, or not
+            greater than zero (including NaN).
     """
     value = raw.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:

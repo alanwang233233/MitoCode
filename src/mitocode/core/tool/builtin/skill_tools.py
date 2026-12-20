@@ -1,21 +1,8 @@
-"""The one built-in tool that loads an Agent Skill's instructions: ``Skill``.
+"""The built-in ``Skill`` tool for loading Agent Skill instructions by name.
 
-The system prompt's skills section lists only each skill's name and
-description (progressive-disclosure level 1); this tool is how the model
-reaches level 2.  It serves a skill by name from the catalogue the manager
-discovered at startup, which is also the boundary: a name outside the
-catalogue reads nothing, whatever path it might correspond to.  That is why
-this tool exists alongside ``Read`` rather than the model reading a
-``SKILL.md`` itself -- user-level skills live outside the workspace, where
-the file tools' containment correctly refuses to go, and the catalogue, not
-the filesystem, decides what is reachable.
-
-Every failure is prose beginning ``"Error: "`` -- no manager wired, an
-unknown name, a skill that vanished after discovery -- matching the rest of
-the package, because ``AgentRuntime`` feeds a tool's return value straight
-back to the model.  An unknown name names the skills that *do* exist, so a
-model that misread the list can recover on its next call without asking the
-user.
+Serves a skill's instruction body from the discovered catalogue, returning
+``"Error: ..."`` prose for a missing manager, unknown name, or unreadable
+skill.
 """
 
 from __future__ import annotations

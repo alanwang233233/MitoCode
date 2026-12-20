@@ -1,96 +1,7 @@
-"""Detached tool calls, and the notification that arrives when one finishes.
+"""Detached background execution of tool calls.
 
-A long call — a test suite, a build, a search over a large tree — blocks the
-agent that asked for it.  :class:`BackgroundRegistry` is the escape hatch:
-:meth:`BackgroundRegistry.launch` hands the call to an :mod:`asyncio` task,
-returns a short handle immediately, and leaves the agent free to do something
-else.  The handle is later redeemed with :meth:`BackgroundRegistry.collect`,
-or the agent is told the answer arrived on its own.
-
-Four decisions in here are load-bearing, and none of them is obvious from the
-method bodies.
-
-**The ceiling is a sibling task, not a wrapper around the work.**  The obvious
-spelling — ``asyncio.wait_for(coro, timeout)`` around the detached call —
-cannot be the discriminator here for two independent reasons.  On Python 3.11+
-``asyncio.TimeoutError`` *is* the builtin ``TimeoutError``, so a socket or
-subprocess timeout raised by the tool itself is indistinguishable from this
-registry's deadline and would be recorded as a timeout it never hit.  And
-``wait_for`` hands back whatever the inner coroutine produced when that
-coroutine suppresses its own ``CancelledError`` — 3.10's implementation returns
-``fut.result()`` after ``_cancel_and_wait``, and 3.11+'s ``Timeout.__aexit__``
-only raises when the exception is ``CancelledError`` — so a task that blew its
-ceiling could be reported as a success.
-
-So :meth:`BackgroundRegistry._run` creates one task for the work and one for the
-deadline and races them.  ``TIMEOUT`` is decided by *which future completed*,
-never by the type of an exception, and it wins over anything the inner produced:
-the ceiling is the registry's promise, not the callee's to extend.  One task for
-the work, created once and never re-wrapped, so ``collect`` never sees a task it
-has to re-timeout — it reads a state, it does not wait.  What this does **not**
-promise is that the work has *stopped*: a coroutine that suppresses its own
-cancellation, or that awaits inside ``asyncio.shield``, outlives the deadline,
-and the registry records ``TIMEOUT`` rather than waiting on a cancellation it
-cannot force.
-
-**Cancellation is recorded and then re-raised, never converted into success.**
-A task cancelled from outside — by :meth:`~BackgroundRegistry.cancel_all`, by
-the interpreter shutting down, by a caller that changed its mind — must end up
-:meth:`TaskState.CANCELLED`, not :meth:`TaskState.DONE`.  The mechanism is
-deliberately asymmetric: the wrapper catches :class:`asyncio.CancelledError`
-only to write the state, and then lets it continue out of the coroutine.  If it
-were swallowed the task would return normally with a ``None`` result, and
-:meth:`BackgroundRegistry._settle` would record an empty success — an
-"it worked" for a piece of work that never ran.  This is the same rule
-:mod:`~mitocode.core.tool.builtin.errors` already enforces at the tool
-boundary, and for the same reason: on Python 3.8+ ``CancelledError`` is a
-:class:`BaseException`, so it is *not* caught by a plain
-``except Exception``.  The ``except CancelledError`` clause below exists to add
-the bookkeeping, not to absorb the signal, and the ``raise`` on the next line
-is the part that matters.
-
-**A result is spent once.**  :meth:`~BackgroundRegistry.collect` returns the
-outcome and clears the stored text, so a second call answers
-:meth:`TaskState.COLLECTED` instead of repeating an answer the model already
-has.  A handle the registry never issued is a *different* condition and reads
-differently: :meth:`TaskState.RUNNING` carrying the marker
-:data:`UNKNOWN_HANDLE`.  "Spent" and "never existed" call for different
-responses from the model — one means go and do something else, the other means
-the handle is wrong and the call must be made again — so they are not
-collapsed into a single empty answer.
-
-**Delivery waits for the caller to be idle, and the rule that decides that
-lives in :mod:`~mitocode.core.tool.builtin.delivery_gate`.**  This is the subtle
-one.  :meth:`~mitocode.core.agent.agent_orchestrator.AgentOrchestrator.send_message`
-*cancels* a session that is currently running and awaits the cancelled task
-before appending the new prompt.  A completion callback that delivered
-immediately would therefore interrupt the very turn that launched the
-background call, discarding whatever that agent was in the middle of doing —
-and it would do so on every single completion, not occasionally.  So
-:meth:`BackgroundRegistry.dispatch_pending` asks that module whether each caller
-may be delivered into and leaves the rest parked; the next dispatch, from
-whoever notices the session went idle, delivers them.  Each handle is claimed
-before the await and un-claimed if the send fails, so a dispatch interrupted
-mid-flight cannot deliver the same notification twice.
-
-The gate itself — which states may be delivered into, why the answer is
-recognised-and-not-running rather than simply not-running, why an unrecognised
-value parks *and is logged*, and what breaks if the duplicated state literal
-drifts from :class:`~mitocode.core.agent.agent_state.AgentState` — is documented
-in full in that module rather than here.  The short form is that delivery
-happens only on a value this build positively recognises as safe, so drift in the
-enum can stop a notification but can never start one into a live turn.
-
-The session and its state are read live, inside the dispatch loop, on every
-iteration — never captured at launch.  A caller that finished an hour ago must
-still be delivered to, so there is nothing to invalidate.
-
-For the same reason :class:`ToolContext` is imported here under
-``TYPE_CHECKING`` only.  ``context.py`` imports this module at module level
-(to build ``field(default_factory=BackgroundRegistry)``), so a runtime import
-back would be a cycle.  :mod:`~mitocode.core.tool.builtin.delivery_gate` is
-imported at module level instead, and imports nothing from here: that direction
-is one-way for the same reason.
+BackgroundRegistry schedules async work under a timeout ceiling, tracks task
+state, and delivers each result once via collection or notification.
 """
 
 from __future__ import annotations
@@ -186,11 +97,9 @@ BACKGROUND_EVENT_TEXT = (
 
 
 class TaskState(Enum):
-    """Lifecycle of one detached call.
+    """Lifecycle state of one detached call.
 
-    ``RUNNING`` is the only non-terminal member; every other one means the
-    outcome is known and ``BackgroundTask.result`` is meaningful (or, for
-    ``COLLECTED``, deliberately gone).
+    ``RUNNING`` is the only non-terminal member.
     """
 
     #: The task is live.  ``result`` is empty, except for the unknown-handle
@@ -242,21 +151,15 @@ TERMINAL_STATES: FrozenSet[TaskState] = frozenset(
 
 @dataclass
 class BackgroundTask:
-    """What is known about one detached call.
+    """Snapshot of one detached call.
 
     Attributes:
-        handle: The ``bg_<n>`` string the model holds.  It is the only thing
-            that survives the process, so it is also the key everything else is
-            filed under.
-        state: Where the call has got to.  ``RUNNING`` until the wrapper
-            settles it.
-        result: The rendered outcome.  Empty while running, empty again once
-            collected — the text is handed over exactly once.
-        caller_id: Id of the agent whose turn launched this, or ``None`` for a
-            launch with no owning turn.  A ``None`` caller is never notified:
-            there is no session to send a message to.
-        timeout: The ceiling that was requested, in milliseconds.  Carried on
-            the record so a timeout can be explained after the fact.
+        handle: The ``bg_<n>`` handle string.
+        state: Current lifecycle state.
+        result: Rendered outcome; emptied once collected or delivered.
+        caller_id: Id of the agent that launched the call, or ``None`` when it
+            has no owning turn and cannot be notified.
+        timeout: Requested ceiling in milliseconds.
     """
 
     handle: str
@@ -346,38 +249,22 @@ class BackgroundRegistry:
         timeout: int,
         notify: Optional[EventNotifier] = None,
     ) -> str:
-        """Start *coro_factory* as a detached task and return its handle.
-
-        Returns as soon as the task is scheduled.  Nothing here awaits the
-        call, so a ten-second operation costs the caller the same as a
-        ten-millisecond one — that is the entire point of the registry.
+        """Schedule *coro_factory* as a detached task and return its handle.
 
         Args:
-            coro_factory: A zero-argument callable returning the awaitable to
-                run.  A factory rather than a coroutine object so that nothing
-                is built, and no frame held, if the launch never runs.
-            caller_id: Id of the agent whose turn is launching this, or
-                ``None`` when there is no owning turn.  ``None`` means the
-                task can be collected but never notified.
-            timeout: Ceiling in milliseconds.  A non-positive or ``None``
-                value falls back to :data:`DEFAULT_TIMEOUT_MS`.
-            notify: Optional System Event sink.  When supplied and
-                *caller_id* is not ``None``, it is invoked once when the task
-                reaches a terminal state; it receives a snapshot of the
-                record and an ``on_delivered`` callback, and returns a
-                cancellation token (or ``None`` when no event was queued).
-                Without a notifier the record stays in the legacy
-                :meth:`pending_notifications` / :meth:`dispatch_pending`
-                flow.
+            coro_factory: Zero-argument callable returning the awaitable to run.
+            caller_id: Owning agent id, or ``None`` for an unnotified task.
+            timeout: Ceiling in milliseconds; non-positive or ``None`` falls
+                back to :data:`DEFAULT_TIMEOUT_MS`.
+            notify: Optional System Event sink invoked once on a terminal
+                state; receives a record snapshot and an ``on_delivered``
+                callback, and returns a cancellation token or ``None``.
 
         Returns:
-            The fresh handle, ``bg_1`` for the first launch on this registry.
+            The fresh handle (``bg_1`` for the first launch).
 
         Raises:
-            MitoCodeBuiltinToolError: When called with no running event loop.
-                A built-in tool body is always inside one, so this means the
-                wiring is wrong rather than the request — which is exactly
-                what that exception type is for.
+            MitoCodeBuiltinToolError: When no event loop is running.
         """
         try:
             loop = asyncio.get_running_loop()
@@ -415,26 +302,18 @@ class BackgroundRegistry:
         return handle
 
     async def collect(self, handle: str) -> BackgroundTask:
-        """Redeem *handle* and return what is known about it.
+        """Redeem *handle* and return a snapshot of its state.
 
-        Does not wait.  A call still in flight comes back ``RUNNING``, which
-        is the same answer a caller gets for a handle that has not finished
-        yet, and the model is expected to ask again — waiting here would
-        reintroduce exactly the blocking this registry exists to remove, on
-        the one code path a model uses to check on its work.
-
-        The return is a copy, so a caller that holds it across another
-        ``collect`` still sees the state it was given rather than the state
-        the second call left behind.
+        Does not wait. The result is spent on the first terminal collection.
 
         Args:
-            handle: The ``bg_<n>`` string returned by :meth:`launch`.
+            handle: The ``bg_<n>`` handle returned by :meth:`launch`.
 
         Returns:
-            A snapshot.  ``DONE``/``FAILED``/``TIMEOUT``/``CANCELLED`` with
-            the result text the first time; ``COLLECTED`` with an empty result
-            once that text has been taken; ``RUNNING`` with
-            :data:`UNKNOWN_HANDLE` when the handle was never issued.
+            A copy of the record: ``DONE``/``FAILED``/``TIMEOUT``/``CANCELLED``
+            with the result the first time, ``COLLECTED`` with an empty result
+            after it is taken, or ``RUNNING`` with :data:`UNKNOWN_HANDLE` for
+            an unissued handle.
         """
         record = self._records.get(handle)
         if record is None:
@@ -516,26 +395,13 @@ class BackgroundRegistry:
         return handle in self._event_delivered
 
     def _announce(self, record: BackgroundTask) -> None:
-        """Offer a settled record to its System Event notifier exactly once.
+        """Offer a terminal record to its System Event notifier at most once.
 
-        Called from every path that finishes a record with an outcome the
-        owning agent should hear about (done, failed, timed out).  Cancelled
-        tasks are deliberately not announced: cancellation is how teardown
-        stops detached work (session switch, shutdown), and waking an idle
-        agent with a cancellation notice would resurrect a run during that
-        teardown.  Idempotent: the handle is remembered once a notifier was
-        attempted, so the wrapper's outer settlement and inner outcome cannot
-        notify twice, and a delivered-synchronously event never leaves a
-        stale cancellation token behind.
-
-        A notifier that raises or returns ``None`` leaves the record out of
-        :attr:`_event_announced`, so it stays collectable through
-        ``BackgroundResult`` and visible to the legacy dispatch path.
+        Idempotent. A notifier that raises or returns ``None`` leaves the
+        record collectable and visible to legacy dispatch.
 
         Args:
-            record: The terminal record to announce.  Mutated only if the
-                notifier delivers the event synchronously through
-                ``on_delivered``.
+            record: The terminal record to announce.
         """
         handle = record.handle
         notifier = self._notifiers.get(handle)
@@ -598,94 +464,18 @@ class BackgroundRegistry:
             record.result = ""
 
     async def dispatch_pending(self, ctx: "ToolContext") -> List[str]:
-        """Deliver every owed notification whose caller is not running.
+        """Deliver owed notifications whose callers are safe to message.
 
-        **This is a coroutine, and it must be awaited.**  Delivery *awaits*
-        ``orchestrator.send_message``, so calling this without ``await`` builds
-        a coroutine object, runs nothing, and returns ``None`` instead of the
-        handle list — the notification is silently never delivered and every
-        parked task stays parked.  The failure is silent in the worst possible
-        way: no exception, no log line, and the agent simply never hears about
-        its finished work.  A caller that does ``registry.dispatch_pending(ctx)``
-        without ``await`` has written a no-op that looks like a call.
-
-        The design brief for this task spells the signature
-        ``def dispatch_pending(self, ctx) -> list[str]``, without an ``async``
-        marker, while its own prose says this method awaits
-        ``send_message``, and its own test asserts on a list that only an
-        awaited coroutine can populate.  Those three cannot all hold; this
-        ``async`` is the one that can.  A synchronous alternative would have to
-        fire the send with ``create_task``, which cannot report whether delivery
-        succeeded and drops the notification outright if the loop is closing —
-        strictly worse than the hazard described above.
-
-        Skips, without marking delivered, anything not positively identifiable as
-        safe to deliver into:
-
-        * a task launched with ``caller_id=None`` — there is no session to
-          message, and it will never acquire one;
-        * a context with no orchestrator attached;
-        * **a caller that is currently running.**  This is the case the whole
-          method exists for.  ``send_message`` cancels a running session and
-          awaits the cancelled task before appending its prompt, so delivering
-          into one would destroy the turn that launched the background call in
-          the first place.  Parking is cheap and the next dispatch retries.
-        * a caller whose session has been removed;
-        * **a caller in any state this build does not recognise** — an unknown
-          string, a missing or non-string ``state``, a malformed session
-          object.  These park *and are logged*
-          (see :func:`~mitocode.core.tool.builtin.delivery_gate.log_unrecognised_state`),
-          because they should never occur: a silent park is indistinguishable
-          from a busy caller, so an ``AgentState`` rename would otherwise turn
-          every notification into an invisible stall.
-
-        What is *not* parked: a caller in ``cancelled`` or ``error``.
-        ``send_message`` only cancels a session that is running, so neither can
-        lose a turn, and
-        :data:`~mitocode.core.tool.builtin.delivery_gate.DELIVERABLE_STATE_VALUES`
-        names every state this build recognises as safe.  The gate is
-        "positively safe to deliver", not "not running" — an identifiable, safe
-        state delivers even when the session will never run again, though
-        whether a terminal session *should* receive a new prompt is a judgement
-        this module cannot make; see the gate module's docstring.
-
-        Every one of those reads is **live**: the session and its state are
-        fetched from the orchestrator inside the loop, on every call, and never
-        captured when the task was launched.  A caller that finished an hour ago
-        is therefore still delivered to on the next dispatch.
-
-        A handle is claimed *before* the await and un-claimed on **every** way
-        the await can end badly — a raising ``send_message`` and a cancelled
-        ``dispatch_pending`` alike — so two dispatches overlapping on one
-        handle cannot both deliver it, and a failed or interrupted send is
-        retried rather than lost.  The ``CancelledError`` clause is not optional
-        bookkeeping: without it, a dispatch cancelled mid-``await`` by session
-        teardown or a user interrupt would leave the handle sitting in
-        :attr:`_delivered`, which :meth:`pending_notifications` filters on, and
-        the notification would be unreachable forever while the record still
-        reads as undelivered.
-
-        Retries are bounded by :data:`MAX_DELIVERY_ATTEMPTS`.  A
-        ``send_message`` that always raises — an orchestrator torn down but
-        still answering ``get_session`` — would otherwise be retried on every
-        dispatch forever, one log line each time, for a handle that is never
-        going to succeed.  After the cap the handle is retired from
-        *notification* only: its record and result stay in :attr:`_records`, so
-        ``collect`` still answers it and nothing the agent asked for is
-        destroyed.  The cap is set high enough that it only ever fires against
-        a genuinely broken sink, not against a transient one.
+        Must be awaited. Caller sessions are read live; callers that are
+        missing, running, or in an unrecognised state are parked and retried
+        on the next dispatch. Unrecognised states are logged.
 
         Args:
-            ctx: The context supplying the orchestrator to message through.
-                Passed in rather than read from the module-level current
-                context so the caller decides which context's orchestrator is
-                used, and so this method is testable without global state.
+            ctx: Context supplying the orchestrator.
 
         Returns:
-            The handles actually delivered, in launch order — and only
-            reachable if this coroutine was awaited; see the note at the top
-            of this docstring.  Empty when everything was parked or already
-            sent, which is a normal outcome and not an error.
+            Handles delivered, in launch order. Failed sends are retried up to
+            :data:`MAX_DELIVERY_ATTEMPTS`; after that only notification stops.
         """
         delivered: List[str] = []
         for record in self.pending_notifications():
@@ -778,18 +568,10 @@ class BackgroundRegistry:
         )
 
     def cancel_all(self) -> None:
-        """Cancel every task still running and record them as cancelled.
+        """Request cancellation of every running task and mark it cancelled.
 
-        Synchronous by design — it is called from teardown paths that cannot
-        await — so the ``CancelledError`` is *scheduled* rather than delivered
-        by the time it returns.  That is why the state is written here rather
-        than left to the wrapper: a caller that reads a record immediately
-        after must not see ``RUNNING`` for a task it just stopped, and must
-        never see ``DONE``.
-
-        Terminal tasks are left alone.  Cancelling them would be a no-op at
-        best, and at worst would overwrite a failure the model has not been
-        told about yet.
+        Synchronous: state is updated immediately, though the tasks unwind
+        asynchronously. Terminal tasks are left unchanged.
         """
         for handle, record in list(self._records.items()):
             if record.state is not TaskState.RUNNING:
@@ -818,18 +600,7 @@ class BackgroundRegistry:
         )
 
     async def stop_all(self) -> None:
-        """Cancel every running detached call and wait for it to finish.
-
-        :meth:`cancel_all` only *requests* cancellation and returns before
-        the tasks have unwound; switching sessions must not leave a task
-        writing results into a registry that is about to be replaced, so
-        this awaits every cancelled task and swallows the resulting
-        ``CancelledError``.
-
-        The work itself is awaited too, not just the wrapper that started
-        it: work that outlived its wrapper is still writing the workspace,
-        and a switch that follows this must not race it.
-        """
+        """Cancel all running detached calls and await their completion."""
         self.cancel_all()
         running = [task for task in self._tasks.values() if not task.done()]
         inner_work = [inner for inner in self._inner.values() if not inner.done()]
@@ -839,50 +610,12 @@ class BackgroundRegistry:
     async def _run(self, record: BackgroundTask, coro_factory: CoroFactory) -> None:
         """Run *coro_factory* under its ceiling and settle *record*.
 
-        **The ceiling is a sibling task, not a wrapper around the work.**
-        ``asyncio.wait_for`` cannot be the discriminator here, on two counts.
-        First, on Python 3.11+ ``asyncio.TimeoutError`` *is* the builtin
-        ``TimeoutError``, so a socket or subprocess timeout raised by the tool
-        itself — common in exactly the work this registry exists to run — is
-        indistinguishable from this registry's own deadline and would be
-        recorded as :attr:`TaskState.TIMEOUT` carrying a fabricated "timed out
-        after N ms".  The two environments then disagree about the same code,
-        because on 3.10 the same exception arrives as a plain ``TimeoutError``
-        and lands in the ordinary failure branch.
-
-        Second, and worse, ``wait_for`` returns whatever the inner coroutine
-        produced when that coroutine suppresses its own ``CancelledError``:
-        3.10's implementation calls ``fut.result()`` after
-        ``_cancel_and_wait``, and 3.11+'s ``Timeout.__aexit__`` only raises when
-        the exception is ``CancelledError``.  A callee that catches its
-        cancellation and returns normally therefore makes a task that blew its
-        ceiling look like a success — the one outcome this module must never
-        produce.
-
-        So the deadline is expressed as its own future racing the work.
-        :attr:`TaskState.TIMEOUT` is chosen when *that* future completed, and
-        it wins over anything the inner produced, because the ceiling is the
-        registry's promise and not the callee's to extend.  A tool's own
-        ``TimeoutError`` is just an exception on the inner future and is
-        reported as :attr:`TaskState.FAILED` on every supported interpreter.
-
-        What this does **not** guarantee: that the inner work has stopped.  A
-        coroutine that suppresses ``CancelledError``, or that awaits inside
-        ``asyncio.shield``, keeps running after the deadline fires, and the
-        registry records ``TIMEOUT`` anyway rather than waiting for a
-        cancellation it cannot force.  :meth:`_drain` consumes a late exception
-        from such a survivor so asyncio does not print an orphan warning about
-        it.
-
-        Settling happens here, inside the coroutine, and not only in the
-        done-callback: a callback cannot observe a cancelled task's outcome
-        without re-raising the cancellation itself, and re-raising it from a
-        callback is how a cancelled task gets reported as a success.
+        The deadline races the work in a sibling task; exceeding it records
+        ``TIMEOUT`` regardless of what the work later produces. Cancellation
+        is recorded and re-raised.
 
         Args:
-            record: The record to settle.  Mutated in place; the caller's
-                stored entry is the same object, which is what lets ``collect``
-                read the outcome without going through the task.
+            record: The record to settle in place.
             coro_factory: The factory handed to :meth:`launch`.
         """
         inner = asyncio.ensure_future(coro_factory())
@@ -1001,29 +734,7 @@ class BackgroundRegistry:
         self._settle(handle, task)
 
     def _settle(self, handle: str, task: "asyncio.Task[None]") -> None:
-        """Fill in a record that nothing settled, and leave the rest alone.
-
-        Reached whenever a handle's wrapper task has finished while its record
-        is still ``RUNNING``, so the record is ``RUNNING`` while its task is
-        already finished.  Two paths get there, and neither is exotic:
-
-        * the wrapper was cancelled before its first line executed, so none of
-          its body ran; and
-        * ``_run``'s first statement is
-          ``asyncio.ensure_future(coro_factory())``, which raises before
-          :meth:`_run` is entered when the factory itself raises or hands back
-          something that is not awaitable.
-
-        The second is the same threat model the rest of this module is built
-        for: the tool mini-DSL parses arbitrary literals, so a model can supply
-        a ``coro_factory`` that is not a callable returning an awaitable, and
-        that failure arrives here rather than on a settled record.  Recording
-        it is the point — the alternative is a handle reading ``RUNNING``
-        forever, with no outcome anyone can ever ask for.
-
-        Called from both the done-callback and :meth:`collect` because the
-        callback is scheduled with ``call_soon`` and may not have run by the
-        time a caller asks.
+        """Settle a record whose task finished while still ``RUNNING``.
 
         Args:
             handle: The handle to reconcile.
@@ -1059,24 +770,14 @@ class BackgroundRegistry:
 
 
 def _seconds(timeout_ms: int) -> float:
-    """Convert a millisecond ceiling into the seconds ``wait_for`` wants.
-
-    A floor at zero rather than a rejection.  ``asyncio.wait_for`` treats a
-    zero ceiling as "expire immediately and cancel", which is a sane reading
-    if one ever reaches here, and the alternative — letting a negative
-    ``TimeoutError`` argument through — is not.  In practice
-    :meth:`BackgroundRegistry.launch` has already replaced a falsy ``timeout``
-    with :data:`DEFAULT_TIMEOUT_MS`, because a model that wrote ``timeout=0``
-    almost certainly meant "no ceiling" rather than "fail instantly", and a
-    zero budget would fail every call.  This floor is the defence behind that
-    policy, not the policy itself.
+    """Convert a millisecond ceiling to non-negative seconds.
 
     Args:
-        timeout_ms: The ceiling as the model stated it.
+        timeout_ms: The ceiling in milliseconds.
 
     Returns:
-        The ceiling in seconds, never negative.  Falls back to
-        :data:`DEFAULT_TIMEOUT_MS` when the value is not a number at all.
+        Seconds, floored at zero; falls back to :data:`DEFAULT_TIMEOUT_MS` for
+        a non-numeric value.
     """
     try:
         return max(float(timeout_ms), 0.0) / 1000.0
@@ -1087,23 +788,14 @@ def _seconds(timeout_ms: int) -> float:
 
 
 def _render(value: Any) -> str:
-    """Return ``str(value)``, or a placeholder when that raises.
-
-    The placeholder names the value's type and the exception type ``str``
-    raised, and nothing else: the exception's own message is *not* included,
-    because that message comes from a rendering failure and handing it to the
-    model would present an internal error as if the tool had produced it.
-    Only the type names are safe to surface -- they identify the failure in a
-    log without smuggling its text into the transcript.
+    """Return ``str(value)``, or a type-only placeholder if that raises.
 
     Args:
-        value: Whatever the detached coroutine returned.  Built-in tools return
-            ``str``, so this is a no-op in practice; the guard is there for a
-            tool that returns something with a hostile ``__str__``.
+        value: Value returned by the detached coroutine.
 
     Returns:
         The rendered value, or ``"<unrenderable <ValueType>: str() raised
-        <ErrorType>>"`` when rendering failed.
+        <ErrorType>>"`` when rendering fails.
     """
     if isinstance(value, str):
         return value

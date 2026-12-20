@@ -41,24 +41,19 @@ _ID_PROTECT = "\x00id-placeholder\x00"
 def render_agent_id(
     text: str, agent_id: Optional[int], workspace: Optional[str] = None
 ) -> str:
-    """Substitute :data:`AGENT_ID_PLACEHOLDER` in *text* when an id exists.
+    """Replace `{id}` in `text` with `agent_id` when the id is non-negative.
+
+    Occurrences inside `workspace` are preserved.
 
     Args:
-        text: Prompt text, possibly carrying ``{id}``.
-        agent_id: The session's id, or ``None``/negative when it has none.
-        workspace: The workspace path the prompt already quotes, when known.
-            It is data, not instruction: occurrences of the placeholder inside
-            it survive the substitution, so a directory named with a literal
-            ``{id}`` is not silently renamed in the persona's eyes.
+        text: Prompt text, possibly containing `{id}`.
+        agent_id: Session id, or `None`/negative when unavailable.
+        workspace: Workspace path quoted in the prompt; placeholders inside
+            it are left unchanged.
 
     Returns:
-        *text* with every ``{id}`` replaced by *agent_id* when the id is a
-        real one; *text* unchanged otherwise.  Braces are not escaped, so the
-        only sequences this can never corrupt are ones that do not contain
-        the literal -- ``{idx}`` and friends stay as written, while a doubled
-        ``{{id}}`` degrades to ``{<agent_id>}``.  A prompt is prose and code,
-        not a format string: only this one named placeholder is substituted,
-        and only outside the protected workspace path.
+        The rendered text, or `text` unchanged when the id is unavailable or
+        no placeholder is present.
     """
     if agent_id is None or agent_id < 0 or AGENT_ID_PLACEHOLDER not in text:
         return text
@@ -192,27 +187,21 @@ class _ToolResultMessageBlock(_MessageBlock):
 
 
 class AgentSession:  # pylint: disable=too-many-instance-attributes
-    """Stateful conversation container for one agent.
+    """Conversation state container for one agent.
 
-    Holds the message history as a list of internal message blocks, merges
-    tools from an optional :class:`ToolManager` with user-supplied tools and
-    schemas, tracks tree relationships (``parent_id`` / ``sub_agent_ids``)
-    and lifecycle :class:`AgentState`, exposes cooperative cancellation, and
-    converts the history into provider-compatible dicts via
-    :meth:`build_standard_context`.
-
-    A non-empty ``system_prompt`` is seeded as the first message block, so it
-    precedes every user and assistant turn in the context.  Managed tools are
-    snapshotted at construction time; call :meth:`refresh_tools` to pick up
-    tools registered afterwards (for example by an MCP refresh).
+    Holds message history, merged tools and schemas, tree relationships, and
+    lifecycle state; supports cancellation and conversion to provider message
+    dicts via `build_standard_context`. A non-empty `system_prompt` is seeded
+    as the first message. Managed tools are snapshotted at construction; call
+    `refresh_tools` to pick up later registrations.
 
     Attributes:
-        provider: The chat provider used by the runtime.
+        provider: Chat provider used by the runtime.
         messages: Ordered internal message blocks forming the context.
-        system_prompt: The role instructions seeded as the first message.
-        tools_map: Merged name-to-callable mapping available to this agent.
-        tool_schemas: OpenAI-compatible tool schemas for ``chat`` requests.
-        state: Current lifecycle state (idle/running/finished/...).
+        system_prompt: Role instructions seeded as the first message.
+        tools_map: Merged name-to-callable tool mapping.
+        tool_schemas: OpenAI-compatible tool schemas for `chat` requests.
+        state: Current lifecycle state.
     """
 
     @staticmethod
@@ -328,20 +317,18 @@ class AgentSession:  # pylint: disable=too-many-instance-attributes
     ) -> List[SystemEvent]:
         """Drain pending System Events into one user message at a safe point.
 
-        Callers must only call this at an allowed injection point: while the
-        session is idle, or after all tool results of the current round have
-        been written and before the next model request.  Never call it while
-        a tool is executing or a model response is streaming.
+        Call only while idle or after all tool results of the current round
+        have been recorded and before the next model request. Never call
+        while a tool is executing or a response is streaming.
 
         Args:
-            resume: Clear the cancellation flag before building the next
-                request.  Used when an idle session is awakened for an event;
-                runtime-level injection after a tool result leaves the flag
-                alone so a pending cancellation still stops the run.
+            resume: Clear the cancellation flag and pending reasoning before
+                the next request. Use when waking an idle session;
+                runtime-level injection leaves the flag intact.
 
         Returns:
-            The events that were injected, in FIFO order.  Empty when there
-            was nothing pending (no message is appended in that case).
+            The injected events in FIFO order, or an empty list if none were
+            pending (no message is appended in that case).
         """
         events = self.system_events.drain()
         if not events:

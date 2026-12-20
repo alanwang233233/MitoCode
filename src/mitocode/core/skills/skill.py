@@ -29,27 +29,22 @@ class SkillRoot:
 
 @dataclass(frozen=True)
 class Skill:  # pylint: disable=too-many-instance-attributes
-    """A valid skill's metadata (progressive-disclosure level 1).
+    """Metadata for one valid skill (progressive-disclosure level 1).
 
-    This is what a caller keeps in memory for every skill: enough for the
-    model to decide when a skill applies, without reading any file.  The
-    instructions themselves are level 2 and are read on demand through
-    :meth:`mitocode.core.skills.skills_manager.SkillsManager.read_skill`.
+    Instructions are read on demand via `SkillsManager.read_skill`.
 
     Attributes:
-        name: Frontmatter ``name``, always equal to the skill directory's
-            name.
-        description: Frontmatter ``description``; the model uses it to decide
-            when the skill applies.
+        name: Frontmatter ``name``, always equal to the skill directory's name.
+        description: Frontmatter ``description``, used to decide when the skill
+            applies.
         path: The skill's own directory.
         skill_md_path: Full path of the ``SKILL.md`` file.
         source: Label of the root the skill was discovered under; ``""`` when
             that root was given as a bare path.
-        license: Optional ``license`` frontmatter value; ``""`` when absent.
-        allowed_tools: Optional ``allowed-tools`` frontmatter value split on
-            commas; empty when absent.
-        metadata: Optional ``metadata`` frontmatter mapping; empty when
+        license: Optional ``license`` value; ``""`` when absent.
+        allowed_tools: Optional ``allowed-tools`` split on commas; empty when
             absent.
+        metadata: Optional ``metadata`` mapping; empty when absent.
     """
 
     name: str
@@ -66,17 +61,12 @@ class Skill:  # pylint: disable=too-many-instance-attributes
 class SkillIssue:
     """One problem found while scanning a candidate skill entry.
 
-    Issues are recorded, never raised: one broken entry must not cost the
-    skills that work, mirroring the MCP manager's philosophy.
-
     Attributes:
-        path: The offending directory or file.  A scanned directory with no
-            ``SKILL.md`` reports the directory; an unreadable or invalid
-            ``SKILL.md`` reports the file; a root that is not a directory
-            reports the root; a shadowed duplicate reports the shadowed
-            skill's directory.
-        detail: Human-readable reason.  Names identifiers (directory names,
-            field names) but never quotes file contents.
+        path: The offending directory or file. A directory without ``SKILL.md``
+            reports the directory; an unreadable or invalid ``SKILL.md`` reports
+            the file; a non-directory root reports the root; a shadowed duplicate
+            reports the shadowed skill's directory.
+        detail: Human-readable reason naming identifiers but never file contents.
     """
 
     path: Path

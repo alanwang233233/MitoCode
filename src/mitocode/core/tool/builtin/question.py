@@ -1,38 +1,4 @@
-"""The value objects and the asker seam behind ``AskUserQuestion``.
-
-The tool layer needs two plain data types and one protocol, and nothing
-UI-shaped.  A question is what the model asked; an :class:`Option` is one
-candidate answer; a :class:`QuestionAsker` is the object that turns the batch
-into answer strings.  Keeping all three here -- rather than in the tool or the
-CLI -- is what lets the core stay ignorant of terminals: the CLI implements
-the protocol, tests script it, and the tool only ever sees ``Question`` values.
-
-Both dataclasses are frozen.  They cross from the tool into another event loop
-(the interactive prompt) and back, and a value that cannot be rebound is one
-less way for a mid-question mutation to make an answer refer to a question
-that no longer exists.  ``options`` is a tuple rather than a list for the same
-reason: ``frozen=True`` alone only blocks rebinding the field, and a list's
-contents would stay mutable, so the tool would still be handing out something
-another party could rewrite.  The tuple makes the whole question actually
-immutable.
-
-The protocol is the same shape as :class:`~mitocode.core.tool.builtin.approval.Approver`
-on purpose -- both answer one question inside a turn -- but its return value
-carries three states rather than a verdict:
-
-* ``None`` means the user cancelled the *whole batch*; the tool should stop
-  asking and tell the model to proceed on its own judgement.
-* A sequence shorter than the questions means the missing tail was skipped;
-  the tool pads the rest rather than failing, because a third-party asker must
-  not be able to break a turn.
-* An empty string at one position means *that* question was skipped, which is
-  different from a cancellation: the user saw it and chose not to answer.
-
-The asker is never replaced by a "fake" implementation that always declines.
-A fake would make "no interactive user" indistinguishable from "the user said
-no", hiding a wiring gap behind a plausible-looking answer.  Absence is a
-normal state, and the tool reports it as such; see ``question_tools``.
-"""
+"""Value objects and the asker protocol behind ``AskUserQuestion``."""
 
 from dataclasses import dataclass
 from typing import Optional, Protocol, Sequence, Tuple, runtime_checkable
@@ -90,18 +56,10 @@ class Question:
 
 @runtime_checkable
 class QuestionAsker(Protocol):  # pylint: disable=too-few-public-methods
-    """Asks a batch of questions and returns one answer per question.
+    """Protocol for asking a batch of questions and returning answer strings.
 
-    Structural, not nominal: any object exposing ``ask`` qualifies, so the CLI
-    dialog and a hand-written test stub are both askers without inheriting
-    from this class.  ``runtime_checkable`` checks only that the attribute
-    exists -- it does not inspect the signature or care whether ``ask`` is a
-    coroutine function; a wrongly shaped asker is caught by the ``await`` at
-    the call site.
-
-    Only one method exists on purpose.  Rendering, key handling and locking
-    all belong to the implementation; the tool only needs a single async entry
-    point that takes the questions and hands back the answers.
+    Any object with an async ``ask`` method qualifies. ``isinstance`` checks
+    only for attribute presence, not signature or awaitability.
     """
 
     async def ask(  # pylint: disable=unnecessary-ellipsis

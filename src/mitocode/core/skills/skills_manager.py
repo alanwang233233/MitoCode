@@ -1,23 +1,8 @@
 """Discovery and management of Agent Skills across ordered roots.
 
-:class:`SkillsManager` scans an ordered list of root directories for skill
-entries — one directory holding a ``SKILL.md`` each — and serves the results:
-a catalogue of :class:`~mitocode.core.skills.skill.Skill` metadata for
-progressive-disclosure level 1, and on-demand instruction bodies for level 2
-via :meth:`SkillsManager.read_skill`.
-
-Two rules shape the module.  Roots are scanned in the order given and the
-first root offering a name wins, so a workspace can override a user-level
-skill of the same name; the shadowed duplicate stays visible through
-:meth:`SkillsManager.issues`.  And scanning is strict per entry but forgiving
-overall: one broken skill directory costs only itself and is recorded as a
-:class:`~mitocode.core.skills.skill.SkillIssue`, never raised, so the skills
-that work are always returned — the same philosophy the MCP manager applies
-to configured servers.
-
-The module knows nothing about *where* roots come from: choosing the
-workspace's ``.mitocode/skills`` or a user-level directory is the caller's
-(wiring layer's) decision, and no default path is hardcoded here.
+`SkillsManager` scans roots in precedence order for directories holding a
+``SKILL.md``, keeps the first skill found per name, and serves instruction
+bodies on demand. Broken entries are recorded as `SkillIssue`, never raised.
 """
 
 import asyncio
@@ -54,15 +39,7 @@ MAX_SKILL_FILE_BYTES = 10 * 1024 * 1024
 
 
 def _read_skill_text(path: Path) -> str:
-    """Read one SKILL.md with the file tools' admission checks applied.
-
-    A named pipe would block the reading thread forever, a directory or a
-    symlink is not the text file a skill entry promises, and an oversized
-    regular file would be loaded whole only to be clamped afterwards — so
-    all three are refused from the ``lstat`` result before anything is
-    opened, mirroring ``fs_tools``' regular-file and 10 MiB-size checks.
-    ``lstat`` rather than ``stat`` is deliberate: a symlinked SKILL.md is
-    refused outright, in step with discovery's symlink rejection.
+    """Read one SKILL.md after regular-file and size admission checks.
 
     Args:
         path: The SKILL.md file to read.
@@ -71,8 +48,9 @@ def _read_skill_text(path: Path) -> str:
         The file's decoded text.
 
     Raises:
-        MitoCodeSkillReadError: If the path is not a regular file, is above
-            :data:`MAX_SKILL_FILE_BYTES`, or cannot be read or decoded.
+        MitoCodeSkillReadError: If the path is not a regular file (symlinks
+            included), exceeds `MAX_SKILL_FILE_BYTES`, or cannot be read or
+            decoded.
     """
     try:
         info = path.lstat()
@@ -203,31 +181,23 @@ class SkillsManager:
     async def read_skill(self, name: str) -> str:
         """Read a known skill's instruction body fresh from disk.
 
-        Progressive-disclosure level 2.  The file is re-read on every call
-        and its frontmatter block, when structurally present, is stripped;
-        field validation is deliberately not repeated, so a file edited after
-        the scan still yields its instructions.  Two things *are* re-checked
-        on every read, because a scan-time verdict can go stale: the file
-        must still resolve inside the scanned roots, and it must pass the
-        regular-file and size admission checks — a SKILL.md swapped for a
-        symlink, a named pipe or an oversized file after discovery is
-        refused, never read.
+        Strips the frontmatter block when structurally present and does not
+        repeat field validation. Each call re-checks containment within the
+        scanned roots and the regular-file and size limits.
 
         Args:
             name: A skill name as returned by :meth:`discover`.
 
         Returns:
-            The instruction body: the text below the frontmatter block with
-            leading and trailing empty lines stripped, or the whole file
-            verbatim when it carries no frontmatter block.
+            The instruction body, or the whole file verbatim when it has no
+            frontmatter block.
 
         Raises:
-            MitoCodeSkillNotFoundError: If *name* is not in the current
+            MitoCodeSkillNotFoundError: If `name` is not in the current
                 catalogue.
-            MitoCodeSkillReadError: If the skill's file cannot be read from
-                disk (deleted, permission denied, decoding failure), is not
-                a regular file or an admitted size, or no longer resolves
-                inside the scanned roots.
+            MitoCodeSkillReadError: If the skill's file cannot be read, is not
+                an admitted regular file or size, or no longer resolves inside
+                the scanned roots.
         """
         skill = self.get(name)
         if skill is None:
@@ -344,24 +314,20 @@ class SkillsManager:
         issues: List[SkillIssue],
         claimed: Dict[str, str],
     ) -> None:
-        """Judge one candidate skill directory.
+        """Judge one candidate skill directory and append the result.
 
-        An entry becomes a skill only when it holds a case-sensitively named,
-        non-symlink ``SKILL.md`` whose contents validate; every other outcome
-        appends an issue.  Symlinked entries — the directory itself or the
-        file — are refused rather than followed: a skill's body is served to
-        the model later by name, and a link planted where the user saw an
-        innocent directory must not turn into an arbitrary-file read.  A
-        name an earlier root already claimed is shadowed: recorded as an
-        issue and skipped, the earlier root's skill standing.
+        A directory becomes a skill only when it holds a non-symlink,
+        case-sensitively named ``SKILL.md`` whose contents validate; otherwise
+        an issue is appended. Symlinked entries are refused, and a name claimed
+        by an earlier root is reported as shadowed.
 
         Args:
             root: The root the entry was found under.
             entry: The candidate skill directory.
             skills: Catalogue accumulator shared across roots.
             issues: Issue accumulator shared across roots.
-            claimed: Skill names already taken by an earlier root, mapped to
-                a string identifying the winning root.
+            claimed: Skill names already taken by an earlier root, mapped to a
+                string identifying the winning root.
         """
         skill_md = self._locate_skill_file(entry, issues)
         if skill_md is None:

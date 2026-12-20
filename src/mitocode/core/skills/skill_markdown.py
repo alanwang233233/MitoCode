@@ -1,21 +1,8 @@
-"""Parsing and validation of SKILL.md files (frontmatter plus body).
+"""Parsing and validation of SKILL.md frontmatter and instruction body.
 
-A ``SKILL.md`` is a markdown file whose YAML frontmatter declares the skill's
-metadata and whose body carries the instructions.  Two entry points serve two
-different needs:
-
-* :func:`split_frontmatter` is structural only — it finds the ``---`` fences
-  and separates the raw frontmatter text from the body without interpreting
-  either, which is what on-demand body reading needs.
-* :func:`parse_skill_markdown` additionally validates every documented field
-  and is what discovery runs before a skill is admitted to the catalogue.
-
-Validation follows the open Agent Skills convention: ``name`` and
-``description`` are required, everything else is optional, and unknown keys
-are ignored so that skills written for newer revisions of the format still
-load.  Error messages name the offending field and the rule it violated but
-never quote the field's value — a value can be arbitrarily long, and the
-field plus rule is what an author needs to fix the file.
+`split_frontmatter` separates raw frontmatter from the body without
+validation; `parse_skill_markdown` validates all documented fields according
+to the open Agent Skills convention.
 """
 
 import re
@@ -65,24 +52,21 @@ class SkillFrontmatter:
 
 
 def split_frontmatter(text: str) -> Tuple[Optional[str], str]:
-    """Split raw SKILL.md text structurally, without validating anything.
+    """Split raw SKILL.md text into frontmatter and body without validation.
 
-    The frontmatter block must open on the text's very first line with a line
-    that rstrips to ``---`` and close with the next such line; the closing
-    delimiter is required, so a block that never closes counts as having no
-    frontmatter at all.  CRLF line endings are accepted, and the returned raw
-    frontmatter is always joined with ``\\n`` regardless of the input's line
-    endings.
+    The frontmatter block must open on the first line with a line rstripping to
+    ``---`` and close with the next such line; an unclosed block counts as no
+    frontmatter. CRLF is accepted, and returned frontmatter is joined with
+    ``\\n``.
 
     Args:
         text: Full contents of a SKILL.md file.
 
     Returns:
-        ``(raw_frontmatter, body)``.  ``raw_frontmatter`` is the unparsed text
-        between the delimiters, or ``None`` when there is no frontmatter block
-        (in which case *body* is the whole text, verbatim).  *body* is the
-        text after the closing delimiter with leading and trailing empty
-        lines stripped.
+        ``(raw_frontmatter, body)``. ``raw_frontmatter`` is the unparsed text
+        between the delimiters, or ``None`` when no block exists (with ``body``
+        being ``text`` verbatim). ``body`` has leading and trailing empty lines
+        stripped.
     """
     # A leading UTF-8 BOM (common from Windows editors) would otherwise make
     # the opening fence invisible and a valid skill read as frontmatter-less.
@@ -106,36 +90,27 @@ def split_frontmatter(text: str) -> Tuple[Optional[str], str]:
 def parse_skill_markdown(
     text: str, expected_name: Optional[str] = None
 ) -> SkillFrontmatter:
-    """Parse and fully validate one SKILL.md file's contents.
+    """Parse and validate one SKILL.md file's contents.
 
-    Unknown frontmatter keys are ignored for forward compatibility.  An
-    optional key written with an empty value — ``license:``, ``allowed-tools:``,
-    ``metadata:`` — is treated as absent.  The ``description`` is validated and
-    reported as one whitespace-normalised line (surrounding whitespace
-    stripped, internal runs collapsed) so consumers can render one line per
-    skill; ``name`` is validated as-is, which its pattern already keeps
-    whitespace-free.
+    Unknown keys are ignored. Empty optional fields (``license:``,
+    ``allowed-tools:``, ``metadata:``) are treated as absent. ``description`` is
+    collapsed to one whitespace-normalised line; ``name`` is validated as-is.
 
     Args:
         text: Full contents of a SKILL.md file.
-        expected_name: When given, the frontmatter ``name`` must equal it (the
-            skill's directory name); a mismatch is an error.
+        expected_name: When given, the frontmatter ``name`` must equal it.
 
     Returns:
         The validated frontmatter and body.
 
     Raises:
-        MitoCodeSkillDefinitionError: If *text* is not a string, there is no
-            frontmatter block, the block is not valid YAML, it does not parse
-            to a mapping, a required field (``name``, ``description``) is
-            missing or ill-typed, ``name`` is longer than 64 characters or
-            violates ``^[a-z0-9]+(-[a-z0-9]+)*$``, ``name`` differs from
-            *expected_name*, ``description`` is not 1..1024 characters after
-            stripping, or an optional field is present with the wrong type
-            (``license`` must be a string; ``allowed-tools`` a comma-separated
-            string or a list of strings; ``metadata`` a string-to-string
-            mapping).  Messages name the offending field and the rule
-            violated; they never quote the field's value.
+        MitoCodeSkillDefinitionError: If `text` is not a string, frontmatter is
+            missing or invalid YAML, the YAML is not a mapping, ``name``
+            (1..64 chars matching ``^[a-z0-9]+(-[a-z0-9]+)*$``) or
+            ``description`` (1..1024 chars after whitespace collapsing) is
+            missing or invalid, ``name`` differs from `expected_name`, or an
+            optional field has the wrong type. Messages name the field and rule
+            but never quote values.
     """
     if not isinstance(text, str):
         raise MitoCodeSkillDefinitionError(

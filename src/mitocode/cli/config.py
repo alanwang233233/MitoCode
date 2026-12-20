@@ -1,22 +1,9 @@
 """Provider credential loading and interactive setup for the MitoCode CLI.
 
-A workspace's ``.mitocode/secret/provider.json`` takes precedence, and the
-user-level copy under the global configuration directory is the fallback for
-people who share one credential across workspaces.  There are no command-line
-overrides, no environment variables and no ``.env`` file: the credential's
-origin is always one of those two files.
-
-Two rules shape this module:
-
-* a credential value is never printed, logged or included in an error message;
-  the setup prompts read the API key with hidden input and errors name only the
-  file, the field and the reason;
-* the credential file is created private: its directory is ``0o700`` and the
-  file itself ``0o600``.
-
-A file that exists but is unusable (unreadable, malformed, wrong root type or
-missing required fields) is a fatal configuration error rather than a silently
-ignored layer, because there is no other source left to fall back to.
+A workspace's `.mitocode/secret/provider.json` takes precedence over the
+user-level copy under the global configuration directory. Credential values
+are never printed or logged, and the credential file is created private
+(`0o700` directory, `0o600` file).
 """
 
 from __future__ import annotations
@@ -288,19 +275,12 @@ def _is_inside(root: Path, candidate: Path) -> bool:
 def write_secret_file(workspace: Path, values: Mapping[str, object]) -> Path:
     """Write the provider credential file with private permissions.
 
-    The write is atomic: the document is written to a private sibling temporary
-    file and moved into place, so an interrupted setup cannot leave a truncated
-    ``provider.json`` behind. An existing file is never replaced, even when it
-    is malformed: the user may still be able to repair it by hand, and silently
-    discarding a credential would be destructive.
-
-    The credential must stay inside the workspace: a ``.mitocode/secret``
-    directory or a ``provider.json`` file that is a symlink pointing
-    elsewhere would otherwise write the key outside the workspace it belongs
-    to.
+    The write is atomic and never replaces an existing file. Blank optional
+    entries are dropped, and a credential path that resolves outside the
+    workspace is rejected.
 
     Args:
-        workspace: Workspace root that receives ``.mitocode/secret/``.
+        workspace: Workspace root that receives `.mitocode/secret/`.
         values: Settings to persist; blank optional entries are dropped.
 
     Returns:
