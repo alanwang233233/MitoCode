@@ -66,7 +66,10 @@ import math
 import re
 from typing import Any, Optional, Tuple
 
+from loguru import logger as loguru_logger
+
 from mitocode.core.tool.builtin.background import (
+    BACKGROUND_EVENT_TEXT,
     DEFAULT_TIMEOUT_MS,
     HANDLE_PREFIX,
     UNKNOWN_HANDLE,
@@ -84,6 +87,8 @@ from mitocode.core.tool.builtin.errors import (
     MitoCodeBuiltinToolError,
     tool_boundary,
 )
+
+logger = loguru_logger.bind(name=__name__)
 
 #: Largest ceiling :func:`background` will hand to the registry, in
 #: milliseconds.  One hour: longer than any single tool call this harness
@@ -326,7 +331,44 @@ async def background(call: str, timeout: int) -> str:
             outcome = await outcome
         return str(outcome)
 
-    handle = ctx.background.launch(_detached, caller_id=caller_id, timeout=timeout_ms)
+    # Route the settled outcome into the caller's System Event buffer.  The
+    # notifier is resolved when the task finishes (not at launch) so a
+    # context whose orchestrator is attached later still delivers, and any
+    # failure here degrades to the BackgroundResult fallback instead of
+    # breaking the detached task.
+    def _notify(record: BackgroundTask, on_delivered: Any) -> Any:
+        orchestrator = ctx.orchestrator
+        if orchestrator is None:
+            return None
+        post_event = getattr(orchestrator, "post_system_event", None)
+        if not callable(post_event):
+            return None
+        text = BACKGROUND_EVENT_TEXT.format(
+            handle=record.handle,
+            state=record.state.value,
+            result=clamp(record.result, ctx.max_output_chars),
+        )
+        try:
+            return post_event(
+                caller_id,
+                text,
+                source="background",
+                on_delivered=on_delivered,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.opt(exception=exc).error(
+                "Could not post System Event for background handle '{}'; "
+                "the result stays collectable with BackgroundResult.",
+                record.handle,
+            )
+            return None
+
+    handle = ctx.background.launch(
+        _detached,
+        caller_id=caller_id,
+        timeout=timeout_ms,
+        notify=_notify if caller_id is not None else None,
+    )
 
     if caller_id is None:
         tail = (
@@ -337,9 +379,10 @@ async def background(call: str, timeout: int) -> str:
         )
     else:
         tail = (
-            "You will be notified here automatically when it finishes, and "
-            f'BackgroundResult("{handle}") returns the result sooner if you '
-            "ask."
+            "Wait for the automatic System Event that will deliver the result "
+            "here when it finishes. BackgroundResult is only a fallback; once "
+            "the result has been delivered through the System Event it can no "
+            "longer be claimed with BackgroundResult."
         )
     reply = (
         f"{handle}: detached '{_clip(parsed.tool_name)}' with a "
@@ -413,13 +456,24 @@ async def background_result(handle: str) -> str:
             "arrive. Re-issue the call if the work is still wanted."
         )
     elif state is TaskState.COLLECTED:
-        body = (
-            f"{record.handle} was already collected: its result was handed "
-            "over once and then dropped, so asking again cannot return it. "
-            "This is not an unknown handle — the task ran and was read. "
-            "Re-issue the original call with Background if you need the "
-            "output again."
-        )
+        if ctx.background.was_event_delivered(record.handle):
+            body = (
+                f"{record.handle} was already delivered through a System "
+                "Event: its result was handed to you as a System Event prompt "
+                "and can no longer be claimed with BackgroundResult. Asking "
+                "again cannot return it. This is not an unknown handle — the "
+                "task ran and its result was delivered via the event. "
+                "Re-issue the original call with Background if you need the "
+                "output again."
+            )
+        else:
+            body = (
+                f"{record.handle} was already collected: its result was handed "
+                "over once and then dropped, so asking again cannot return it. "
+                "This is not an unknown handle — the task ran and was read. "
+                "Re-issue the original call with Background if you need the "
+                "output again."
+            )
     else:
         # A TaskState member this build predates.  Rendered rather than
         # raised so the boundary's type-name format stays reserved for

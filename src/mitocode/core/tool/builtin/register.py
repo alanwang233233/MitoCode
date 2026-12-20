@@ -299,8 +299,12 @@ _BUILTIN_TOOLS: Tuple[Tuple[str, Callable[..., Any], str, str, str, str], ...] =
         "the detached call is held to -- never a wait this call performs; "
         "state a concrete value such as 300000, since zero or less means "
         "the default ceiling and anything above one hour is clamped down "
-        "to it. Collect the output later with BackgroundResult using the "
-        "handle.",
+        "to it. When the detached call finishes, its result is delivered to "
+        "you automatically as a System Event prompt: wait for that event. "
+        "BackgroundResult is only a fallback for checking a handle or "
+        "collecting a result that has not arrived by event; once a result "
+        "has been delivered through a System Event it can no longer be "
+        "claimed with BackgroundResult.",
         "background",
         "call",
     ),
@@ -309,15 +313,20 @@ _BUILTIN_TOOLS: Tuple[Tuple[str, Callable[..., Any], str, str, str, str], ...] =
         background_result,
         "Redeem a background handle and report the task's outcome.",
         "Redeem one background handle returned by Background and report "
-        "what is known about that task. This call does not wait: a task "
-        "still in flight is reported as running, so ask again later. A "
-        "finished task returns its output and a failed one returns its "
-        "error; timed-out, cancelled, already-collected and unknown "
+        "what is known about that task. This tool is only a fallback: a "
+        "normal Background completion arrives automatically as a System "
+        "Event prompt, so prefer waiting for that event instead of polling. "
+        "This call does not wait: a task still in flight is reported as "
+        "running, so ask again later. A finished task returns its output and "
+        "a failed one returns its error; timed-out, cancelled, "
+        "already-collected, already-delivered-via-System-Event and unknown "
         "handles each return a distinct message -- 'already collected' "
-        "means the output was handed over once and then dropped, while "
-        "'unknown' means no task with that handle was ever issued. handle "
-        "may be the bare bg token or the whole reply sentence that carried "
-        "it.",
+        "means the output was handed over once through this tool and then "
+        "dropped, 'delivered through a System Event' means the event prompt "
+        "already carried the result and it can no longer be claimed here "
+        "(both are spent), while 'unknown' means no task with that handle "
+        "was ever issued. handle may be the bare bg token or the whole "
+        "reply sentence that carried it.",
         "background.result",
         "handle",
     ),
