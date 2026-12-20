@@ -423,6 +423,56 @@ def test_build_system_prompt_reports_mcp_unavailability(tmp_path):
     assert "config file is invalid" in prompt
 
 
+def test_build_system_prompt_unavailability_wins_over_status(tmp_path):
+    """MCP that never started has no per-server truth to tell."""
+    prompt = build_system_prompt(
+        tmp_path,
+        mcp_status={"docs": McpServerStatus(state="connected", error="", tool_count=2)},
+        mcp_unavailable="config file is invalid",
+    )
+
+    assert prompt.count("## MCP Servers") == 1
+    assert "MCP is unavailable" in prompt
+    assert "- docs:" not in prompt, "a manager that never started lists no servers"
+
+
+def test_build_system_prompt_failed_server_without_error_has_no_dangling_colon(
+    tmp_path,
+):
+    """An empty error string must not leave a trailing ': ' on the line."""
+    prompt = build_system_prompt(
+        tmp_path,
+        mcp_status={"s": McpServerStatus(state="failed", error="", tool_count=0)},
+    )
+
+    assert "- s: failed, no tools registered" in prompt
+    assert "- s: failed, no tools registered:" not in prompt
+
+
+def test_build_system_prompt_renders_unknown_states_generically(tmp_path):
+    """disconnected — and any state a future build adds — still gets a line."""
+    prompt = build_system_prompt(
+        tmp_path,
+        mcp_status={
+            "s": McpServerStatus(state="disconnected", error="", tool_count=0)
+        },
+    )
+
+    assert "- s: disconnected, no tools registered" in prompt
+
+
+def test_build_system_prompt_fills_every_skills_slot(tmp_path):
+    """A persona asking twice gets the catalogue twice, never a leftover."""
+    persona = _general("A\n\n{skills}\n\nB\n\n{skills}\n")
+
+    prompt = _prompt(
+        tmp_path, skills=(_skill("alpha", "Do alpha things."),), persona=persona
+    )
+
+    assert prompt.count("- alpha: Do alpha things.") == 2
+    assert "{skills}" not in prompt
+
+
 def test_build_system_prompt_without_mcp_adds_no_mcp_section(tmp_path):
     """MCP that was simply not configured stays out of the prompt."""
     prompt = build_system_prompt(tmp_path)

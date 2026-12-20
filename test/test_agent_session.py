@@ -938,6 +938,26 @@ class TestSystemPromptAndToolRefresh:
             "没有 id 时占位符应保持可见"
         )
 
+    def test_agent_id_zero_is_still_a_real_id(self, make_session):
+        """0 是编排器分配的第一个 id：假值陷阱不能让 {id} 残留."""
+        # Act
+        session = make_session(system_prompt="Agent {id} of MitoCode.", agent_id=0)
+        # Assert
+        assert session.system_prompt == "Agent 0 of MitoCode.", (
+            "agent_id=0 是真实 id，占位符必须被替换"
+        )
+
+    def test_agent_id_placeholder_leaves_longer_braces_alone(self, make_session):
+        """{idx}、{identity} 等更长序列不是 {id}：字面替换不吞并邻居."""
+        # Act
+        session = make_session(
+            system_prompt="See {idx} and {identity}; you are {id}.", agent_id=9
+        )
+        # Assert
+        assert session.system_prompt == "See {idx} and {identity}; you are 9.", (
+            "只有字面 {id} 被替换"
+        )
+
     def test_agent_id_placeholder_survives_brace_heavy_prompt(self, make_session):
         """其他花括号序列不是 format 字符串：只有 {id} 被替换."""
         # Act
