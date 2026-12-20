@@ -39,6 +39,7 @@ from mitocode.core.agent.agent_session import (
     _PlainTextMessageBlock,
     _ToolCallMessageBlock,
     _ToolResultMessageBlock,
+    render_agent_id,
 )
 from mitocode.core.agent.template.template import AgentTemplate, render_text
 
@@ -64,7 +65,8 @@ def apply_template(
         ``None``.  The session is modified in place.
     """
     blocks: List[Any] = [
-        _build_block(raw, workspace) for raw in template.session_autoload
+        _build_block(raw, workspace, session.agent_id)
+        for raw in template.session_autoload
     ]
     if not blocks:
         return
@@ -103,13 +105,16 @@ def _is_system_text(block: Any) -> bool:
     return isinstance(block, _PlainTextMessageBlock) and block.role == "system"
 
 
-def _build_block(raw: Mapping[str, Any], workspace: Optional[Path]) -> Any:
+def _build_block(raw: Mapping[str, Any], workspace: Optional[Path], agent_id: int) -> Any:
     """Build one internal message block from a validated template block.
 
     Args:
         raw: A block as normalised by
             :func:`~mitocode.core.agent.template.template_json.parse_template_json`.
         workspace: Substituted into ``{workspace}`` in text blocks.
+        agent_id: The replaying session's id, substituted into ``{id}`` in
+            text blocks; negative when the session has none, which leaves the
+            placeholder visible.
 
     Returns:
         The corresponding internal block, ready to append to
@@ -124,8 +129,9 @@ def _build_block(raw: Mapping[str, Any], workspace: Optional[Path]) -> Any:
     """
     kind = raw.get("kind")
     if kind == "text":
+        message = render_text(str(raw["message"]), workspace)
         block = _PlainTextMessageBlock(
-            raw["role"], render_text(str(raw["message"]), workspace)
+            raw["role"], render_agent_id(message, agent_id)
         )
         block.reasoning_content = str(raw.get("reasoning_content", ""))
         return block

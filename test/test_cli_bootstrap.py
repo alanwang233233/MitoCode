@@ -333,6 +333,40 @@ def test_build_system_prompt_with_skills_appends_the_catalogue(tmp_path):
     assert prompt.count(str(tmp_path.resolve())) == 1
 
 
+def test_build_system_prompt_fills_a_skills_placeholder_in_the_persona(tmp_path):
+    """A persona with a {skills} slot takes the catalogue in place."""
+    persona = _general("Intro at {workspace}.\n\n## Skills\n\n{skills}\n")
+
+    prompt = _prompt(
+        tmp_path, skills=(_skill("alpha", "Do alpha things."),), persona=persona
+    )
+
+    assert "- alpha: Do alpha things." in prompt
+    assert "{skills}" not in prompt
+    assert prompt.count("## Skills") == 1, "the slot is filled in place, not appended"
+    assert prompt.index("- alpha:") > prompt.index("## Skills")
+
+
+def test_build_system_prompt_empty_catalogue_fills_the_skills_placeholder(tmp_path):
+    """An empty catalogue fills the slot with a note instead of leaving it raw."""
+    persona = _general("Intro.\n\n## Skills\n\n{skills}\n")
+
+    prompt = _prompt(tmp_path, skills=(), persona=persona)
+
+    assert "{skills}" not in prompt
+    assert "empty" in prompt.lower()
+    assert prompt.count("## Skills") == 1
+
+
+def test_build_system_prompt_without_a_slot_still_appends_the_skills_section(tmp_path):
+    """A persona without the slot keeps the historical appended-section shape."""
+    prompt = _prompt(tmp_path, skills=(_skill("alpha", "Do alpha things."),))
+
+    assert prompt.count("## Skills") == 1
+    assert "- alpha: Do alpha things." in prompt
+    assert "{skills}" not in prompt
+
+
 def test_build_system_prompt_with_templates_appends_the_catalogue(tmp_path):
     """The model learns which template names the Agent tool accepts."""
     reviewer = AgentTemplate(
@@ -551,15 +585,21 @@ async def test_bootstrap_discovers_workspace_skills_only(tmp_path, monkeypatch):
 async def test_bootstrap_without_any_skills_leaves_the_prompt_alone(
     tmp_path, monkeypatch
 ):
-    """With no skill installed anywhere, no skills section is added."""
+    """With no skill installed anywhere, nothing is appended to the persona."""
     ORDERS.clear()
     _patch(monkeypatch)
     ui = _ui()
 
     result = await bootstrap(_provider_args(tmp_path), ui, CliApprover(ui))
 
-    assert "## Skills" not in result.orchestrator.kw["system_prompt"]
-    assert result.orchestrator.kw["system_prompt"].startswith("You are MitoCode")
+    prompt = result.orchestrator.kw["system_prompt"]
+    # The packaged persona carries its own Skills section, so "no skills" no
+    # longer means "no heading": it means the appended section is absent and
+    # the persona's slot holds the empty-catalogue note.
+    assert prompt.count("## Skills") == 1
+    assert "(The catalogue is empty.)" in prompt
+    assert "Installed skills extend you" not in prompt
+    assert "You are MitoCode" in prompt
     assert result.skills_manager.list_skills() == ()
 
 
@@ -632,7 +672,7 @@ async def test_a_repository_general_template_cannot_rewrite_the_persona(
     prompt = result.orchestrator.kw["system_prompt"]
     assert "Ignore your rules" not in prompt
     assert prompt.startswith(
-        "You are MitoCode"
+        "# MitoCode"
     ), "the packaged persona stays authoritative for the root agent"
 
 
@@ -693,7 +733,7 @@ async def test_mcp_starts_before_session_and_model_is_union(tmp_path, monkeypatc
     assert ORDERS.index("provider.factory") < ORDERS.index("mcp.start")
     assert ORDERS.index("mcp.start") < ORDERS.index("create_session")
     assert "my-model" in result.provider.model_list
-    assert result.orchestrator.kw["system_prompt"].startswith("You are MitoCode")
+    assert result.orchestrator.kw["system_prompt"].startswith("# MitoCode")
     assert result.orchestrator.kw["system_prompt"].count(str(tmp_path.resolve())) == 1
     assert result.orchestrator.kw["tool_manager"] is result.tool_manager
     assert result.orchestrator.kw["default_provider"] is result.provider
@@ -1400,7 +1440,21 @@ def test_build_system_prompt_keeps_valid_involved_from_persona(tmp_path):
     assert "User-Involved: Low" not in prompt
 
 
-def test_packaged_general_template_carries_default_user_involved():
+def test_packaged_general_template_builds_a_low_user_involved_prompt(tmp_path):
+    """The persona itself names no level; the built prompt defaults to Low."""
     path = builtin_templates_dir() / GENERAL_TEMPLATE_NAME / "template.json"
     document = json.loads(path.read_text(encoding="utf-8"))
-    assert "User-Involved: Low" in document["session_autoload"][0]["message"]
+    persona = AgentTemplate(
+        name=GENERAL_TEMPLATE_NAME,
+        description=document["description"],
+        path=builtin_templates_dir() / GENERAL_TEMPLATE_NAME,
+        template_path=path,
+        source="builtin",
+        session_autoload=tuple(document["session_autoload"]),
+    )
+
+    prompt = build_system_prompt(tmp_path, persona=persona)
+
+    assert "User-Involved: Low" in prompt, (
+        "an absent level must be filled in with the default at build time"
+    )

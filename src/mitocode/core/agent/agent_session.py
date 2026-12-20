@@ -21,6 +21,34 @@ from ..chat_provider.sample_chat_provider import _SampleChatProvider
 
 logger = loguru_logger.bind(name=__name__)
 
+AGENT_ID_PLACEHOLDER = "{id}"
+"""The literal a system prompt may use to name the agent it seeds.
+
+Substituted with the session's own ``agent_id`` when the prompt becomes the
+first message block, so every session built from the shared persona speaks
+as itself.  A session that has no id (the ``-1`` default of a directly
+constructed :class:`AgentSession`) keeps the placeholder visible, the same
+honesty ``render_text`` applies to ``{workspace}`` without a workspace.
+"""
+
+
+def render_agent_id(text: str, agent_id: Optional[int]) -> str:
+    """Substitute :data:`AGENT_ID_PLACEHOLDER` in *text* when an id exists.
+
+    Args:
+        text: Prompt text, possibly carrying ``{id}``.
+        agent_id: The session's id, or ``None``/negative when it has none.
+
+    Returns:
+        *text* with every ``{id}`` replaced by *agent_id* when the id is a
+        real one; *text* unchanged otherwise.  Every other brace sequence is
+        returned untouched -- a prompt is prose and code, not a format
+        string, so only this one named placeholder is ever substituted.
+    """
+    if agent_id is None or agent_id < 0 or AGENT_ID_PLACEHOLDER not in text:
+        return text
+    return text.replace(AGENT_ID_PLACEHOLDER, str(agent_id))
+
 
 class _MessageBlock:
     """Base class for all message elements in the conversation history."""
@@ -198,7 +226,9 @@ class AgentSession:  # pylint: disable=too-many-instance-attributes
         self.name: str = settings.get("name", "")
         self.description: str = settings.get("description", "")
         self.parent_id: int | None = settings.get("parent_id", None)
-        self.system_prompt: str = settings.get("system_prompt", "") or ""
+        self.system_prompt: str = render_agent_id(
+            settings.get("system_prompt", "") or "", self.agent_id
+        )
         self.sub_agent_ids: List[int] = []
         self.state: AgentState = AgentState.DEFAULT
 

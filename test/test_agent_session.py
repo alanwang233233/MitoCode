@@ -917,6 +917,38 @@ class TestSystemPromptAndToolRefresh:
         assert first.message == "You are MitoCode.", "首块内容应为提示词原文"
         assert first.finished is True, "system 块构造后应立即完成"
 
+    def test_agent_id_placeholder_is_replaced_in_system_prompt(self, make_session):
+        """带 agent_id 构造 → system prompt 中的 {id} 替换为该会话的 id."""
+        # Act
+        session = make_session(system_prompt="Agent {id} of MitoCode.", agent_id=7)
+        # Assert
+        assert session.system_prompt == "Agent 7 of MitoCode.", (
+            "system_prompt 属性应携带替换后的 id"
+        )
+        assert session.messages[0].message == "Agent 7 of MitoCode.", (
+            "system 首块应携带替换后的 id"
+        )
+
+    def test_agent_id_placeholder_stays_visible_without_an_agent_id(self, make_session):
+        """未分配 agent_id（默认 -1）→ {id} 占位符原样保留，不被静默删除."""
+        # Act
+        session = make_session(system_prompt="Agent {id} of MitoCode.")
+        # Assert
+        assert session.system_prompt == "Agent {id} of MitoCode.", (
+            "没有 id 时占位符应保持可见"
+        )
+
+    def test_agent_id_placeholder_survives_brace_heavy_prompt(self, make_session):
+        """其他花括号序列不是 format 字符串：只有 {id} 被替换."""
+        # Act
+        session = make_session(
+            system_prompt='Use {"a": 1} and {other}; you are {id}.', agent_id=3
+        )
+        # Assert
+        assert session.system_prompt == 'Use {"a": 1} and {other}; you are 3.', (
+            "除 {id} 外的花括号应原样保留"
+        )
+
     @pytest.mark.parametrize(
         "settings",
         [{}, {"system_prompt": ""}],

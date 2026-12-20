@@ -140,6 +140,24 @@ follow them before acting:
 """Appended to the system prompt when at least one skill was discovered, with
 the ``- name: description`` catalogue in the ``{skills}`` slot."""
 
+SKILLS_PLACEHOLDER = "{skills}"
+"""The slot a persona may carry to take the skill catalogue in place.
+
+A persona that declares the slot (the packaged ``general`` one does) gets the
+catalogue substituted where it asked for it instead of an appended section --
+otherwise the prompt would carry two ``## Skills`` headings, one authored and
+one bolted on.
+"""
+
+SKILLS_EMPTY_CATALOGUE = "(The catalogue is empty.)"
+"""What an empty skill catalogue renders into a persona's ``{skills}`` slot.
+
+A persona with the slot asked for a catalogue, so the slot is filled even when
+nothing was discovered: leaving ``{skills}`` visible would read as a wiring
+bug, and the sentence keeps the persona's own "ignore this section" rule
+applicable.
+"""
+
 TEMPLATES_PROMPT_SECTION = """
 
 ## Agent Templates
@@ -530,6 +548,7 @@ def build_system_prompt(
     )
     level = explicit or find_user_involved(prompt) or DEFAULT_USER_INVOLVED
     prompt = with_user_involved(prompt, level)
+    catalogue = ""
     if skills:
         # One line per skill, whatever a Skill value built outside the parser
         # carries: a description with newlines would otherwise turn the
@@ -537,6 +556,13 @@ def build_system_prompt(
         catalogue = "\n".join(
             f"- {skill.name}: {' '.join(skill.description.split())}" for skill in skills
         )
+    if SKILLS_PLACEHOLDER in prompt:
+        # The persona asked for the catalogue in place; fill the slot whether
+        # or not anything was discovered, and never also append the section.
+        prompt = prompt.replace(
+            SKILLS_PLACEHOLDER, catalogue or SKILLS_EMPTY_CATALOGUE
+        )
+    elif catalogue:
         prompt += SKILLS_PROMPT_SECTION.format(skills=catalogue)
     if templates:
         catalogue = "\n".join(

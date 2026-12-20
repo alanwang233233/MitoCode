@@ -69,9 +69,12 @@ def _result(call_id, content, success=True):
     }
 
 
-def _session(system_prompt=BASE_PROMPT):
+def _session(system_prompt=BASE_PROMPT, agent_id=None):
     """Build a real AgentSession with a scripted provider."""
-    return AgentSession(provider=ScenarioProvider(), system_prompt=system_prompt)
+    settings = {"provider": ScenarioProvider(), "system_prompt": system_prompt}
+    if agent_id is not None:
+        settings["agent_id"] = agent_id
+    return AgentSession(**settings)
 
 
 def _roles(session):
@@ -237,6 +240,25 @@ def test_without_a_workspace_the_placeholder_stays_visible(tmp_path):
     apply_template(session, _template([_text("system", "at {workspace}")]))
 
     assert session.messages[0].message == "at {workspace}"
+
+
+def test_the_agent_id_placeholder_is_replaced_in_text_blocks():
+    """A template persona that names the agent names *this* agent."""
+    session = _session(agent_id=5)
+
+    apply_template(session, _template([_text("system", "Agent {id} reporting.")]))
+
+    assert session.messages[0].message == "Agent 5 reporting."
+    assert session.system_prompt == "Agent 5 reporting."
+
+
+def test_the_agent_id_placeholder_stays_visible_without_an_agent_id():
+    """A session that has no id keeps the placeholder, like {workspace}."""
+    session = _session()
+
+    apply_template(session, _template([_text("system", "Agent {id} reporting.")]))
+
+    assert session.messages[0].message == "Agent {id} reporting."
 
 
 # --- orchestrator wiring ---------------------------------------------------
