@@ -1195,7 +1195,12 @@ async def test_glob_refuses_an_empty_pattern(walk_tree):
             "Error: glob failed: no_such_dir does not exist, so "
             "there is nothing to walk.",
         ),
-        ("note.txt", "Error: glob on note.txt failed: it is not a directory."),
+        (
+            "note.txt",
+            "Error: glob on note.txt failed: it is not a directory. Pass "
+            "the directory to walk as path; to inspect one known file, "
+            "Read it instead.",
+        ),
     ],
     ids=["missing", "not-a-directory"],
 )
@@ -1466,7 +1471,13 @@ async def test_grep_refuses_an_empty_pattern(grep_tree):
             "Error: grep failed: no_such_dir does not exist, so "
             "there is nothing to search.",
         ),
-        ("note_a.txt", "Error: grep on note_a.txt failed: it is not a directory."),
+        (
+            "note_a.txt",
+            "Error: grep on note_a.txt failed: it is not a directory. grep "
+            "searches the files inside a directory, not one file's "
+            "contents; to search a single file, Read it instead, or pass a "
+            "directory as path.",
+        ),
     ],
     ids=["missing", "not-a-directory"],
 )

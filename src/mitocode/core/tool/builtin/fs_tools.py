@@ -451,7 +451,11 @@ def _glob_sync(
                 f"Error: glob failed: {display_root} does not exist, so "
                 f"there is nothing to walk."
             )
-        return f"Error: glob on {display_root} failed: it is not a directory."
+        return (
+            f"Error: glob on {display_root} failed: it is not a directory. "
+            "Pass the directory to walk as path; to inspect one known file, "
+            "Read it instead."
+        )
     ignore = _load_ignore(walk_root)
     if include_hidden:
         ignore = ignore.with_hidden_directories()
@@ -631,7 +635,12 @@ def _grep_sync(  # pylint: disable=too-many-arguments,too-many-positional-argume
                 f"Error: grep failed: {display_root} does not exist, so "
                 f"there is nothing to search."
             )
-        return f"Error: grep on {display_root} failed: it is not a directory."
+        return (
+            f"Error: grep on {display_root} failed: it is not a directory. "
+            "grep searches the files inside a directory, not one file's "
+            "contents; to search a single file, Read it instead, or pass a "
+            "directory as path."
+        )
     ignore = _load_ignore(walk_root)
     if include_hidden:
         ignore = ignore.with_hidden_directories()
