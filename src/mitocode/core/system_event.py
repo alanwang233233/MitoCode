@@ -1,29 +1,8 @@
-"""System Event: prompt fragments delivered to an agent at safe moments.
+"""Buffered prompt fragments delivered to an agent at safe injection points.
 
-Components outside the agent loop — a finished Background task, a watcher, a
-future hook — sometimes need to tell a running agent something.  Writing a
-message straight into the conversation is unsafe: it can land while the agent
-is streaming a model response or in the middle of a tool call.  A
-:class:`SystemEventBuffer` separates *saying something* from *injecting it*:
-
-* any component calls :meth:`SystemEventBuffer.post` (directly or through
-  :meth:`~mitocode.core.agent.agent_session.AgentSession.post_system_event`);
-* the event waits in the buffer until
-  :meth:`~mitocode.core.agent.agent_session.AgentSession.inject_pending_system_events`
-  is called at an allowed injection point — while the agent is idle, or right
-  after a tool call returned and before the next model request.
-
-Each :class:`SystemEvent` is a plain prompt fragment.  When one or more events
-are injected together they are merged into a single ``user`` message joined by
-a blank line, so the model sees one uninterrupted prompt rather than several
-back-to-back user turns.
-
-The optional ``on_delivered`` callback is how a producer learns that its event
-actually reached the conversation.  The Background registry uses it to mark a
-result as spent so ``BackgroundResult`` can no longer claim it.  A producer can
-also :meth:`SystemEvent.cancel` a still-buffered event — for example when the
-result was collected through a fallback path first — and a cancelled event is
-never injected or reported as delivered.
+`SystemEventBuffer.post` queues `SystemEvent` instances, which are later
+drained and merged into a single user message at the agent loop's allowed
+injection points.
 """
 
 from __future__ import annotations
@@ -192,25 +171,23 @@ class SystemEventBuffer:
         source: str = "",
         on_delivered: Optional[OnDelivered] = None,
     ) -> SystemEvent:
-        """Append an event and return it.
+        """Append an event to the buffer and return it.
 
         Args:
-            content: Either prompt text (wrapped in a fresh
-                :class:`SystemEvent` with *source* and *on_delivered*) or an
-                already constructed :class:`SystemEvent`, which is stored as
-                is and returned unchanged.  Passing an event instance lets a
-                producer keep the handle it can :meth:`SystemEvent.cancel`
-                later.
-            source: Producer label, used only when *content* is a string.
-            on_delivered: Delivery callback, used only when *content* is a
+            content: Prompt text, wrapped in a fresh `SystemEvent` with `source`
+                and `on_delivered`, or an existing active `SystemEvent` stored
+                as-is.
+            source: Producer label; used only when `content` is a string.
+            on_delivered: Delivery callback; used only when `content` is a
                 string.
 
         Returns:
-            The event now stored in the buffer.
+            The event stored in the buffer.
 
         Raises:
-            TypeError: If *content* is neither a string nor a SystemEvent.
-            ValueError: If a string *content* is empty or whitespace only.
+            TypeError: If `content` is neither a string nor a `SystemEvent`.
+            ValueError: If a string `content` is blank, or an event instance is
+                already delivered, cancelled, or previously posted.
         """
         if isinstance(content, SystemEvent):
             event = content

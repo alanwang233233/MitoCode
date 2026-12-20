@@ -1,42 +1,8 @@
-"""The built-in ``AskUserQuestion`` tool: ask the user inside the turn.
+"""The built-in ``AskUserQuestion`` tool for asking the user during a turn.
 
-``AgentRuntime`` feeds a tool's return value straight back to the model, so
-this tool never raises for a bad argument and never leaves a turn waiting: it
-validates the JSON-shaped batch, hands the parsed questions to the context's
-:class:`~mitocode.core.tool.builtin.question.QuestionAsker`, and renders the
-answers -- or a degradation sentence -- as prose.
-
-Two choices in this module deserve their own explanation.
-
-**Options are required.**  A question with no candidates cannot be answered
-with a keystroke; it becomes a free-text prompt wearing a panel's clothes.
-Forcing two to four options makes the model enumerate the plausible answers,
-which is most of the value of asking at all.  Genuinely open questions still
-fit: the panel always adds a free-text row, and a "you decide" option can be
-one of the candidates.  Requiring options is therefore a constraint on the
-*model's thinking*, not a limitation on what the user can say.
-
-**An absent asker is ``None``, not a plausible fake.**  ``ToolContext.asker``
-is ``None`` in any session with no interactive user -- a background run, a
-TUI that has not been wired, a unit test.  A fake that always declined would
-make that indistinguishable from a user actually saying no, and would turn a
-wiring gap into a confident-looking assumption.  Since no asker is a normal
-shape rather than a bug, the tool answers with :data:`UNAVAILABLE` and lets
-the model proceed; only a genuinely broken argument earns an ``Error:``.
-
-The optional fields are corrected rather than rejected: a non-string
-``header`` becomes ``""``, a non-boolean ``multi_select`` becomes ``False``,
-and a non-string ``description`` becomes ``""``.  These are cosmetic and the
-model has nothing to act on if told they were mistyped -- it cannot know
-which type was expected from a one-line error any better than from the schema.
-Structural mistakes (a missing question, too few options, duplicate labels)
-are different: those the model *can* fix on the next call, so they are named
-precisely and refused.
-
-This module deliberately omits ``from __future__ import annotations``.  The
-annotations here are kept as real objects so ``ToolManager``'s schema builder
-recognises the ``TypedDict`` inputs directly; stringised annotations would
-have to be resolved before ``is_typeddict`` could see them.
+Validates a JSON-shaped batch of questions and passes them to the context's
+`QuestionAsker`, returning prose answers or a degradation message rather than
+raising.
 """
 
 from typing import Any, List, Sequence, Set, TypedDict, Union
@@ -260,20 +226,18 @@ async def ask_user_question(questions: List[QuestionInput]) -> str:
     """Ask the user up to four multiple-choice questions and return the answers.
 
     Args:
-        questions: Between one and :data:`MAX_QUESTIONS` questions.  Each needs
-            a non-empty ``question`` text and two to four ``options`` with
-            unique labels; ``header`` (clamped to
-            :data:`MAX_HEADER_CHARS`), ``options[].description`` and
-            ``multi_select`` are optional.
+        questions: Between one and `MAX_QUESTIONS` questions. Each requires
+            non-empty ``question`` text and two to four ``options`` with unique
+            labels; ``header`` (clamped to `MAX_HEADER_CHARS`),
+            ``options[].description``, and ``multi_select`` are optional.
 
     Returns:
-        On success, a ``"User answered N of M question(s):"`` header and one
-        ``- "question" → answer`` line per question, with skipped questions
-        marked ``(skipped)``.  When the user cancels the batch, or skips every
-        question, or the session has no interactive user, a sentence telling
-        the model to proceed on its own judgement.  A structurally invalid
-        batch returns ``"Error: AskUserQuestion: ..."`` naming the offending
-        question or option.
+        On success, a header and one line per question showing each answer,
+        with skipped questions marked ``(skipped)``. If the user cancels, skips
+        every question, or no interactive user is available, returns a sentence
+        telling the model to proceed on its best judgement. A structurally
+        invalid batch returns ``"Error: AskUserQuestion: ..."`` naming the
+        offending question or option.
     """
     parsed = _parse_questions(questions)
     if isinstance(parsed, str):

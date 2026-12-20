@@ -1,27 +1,7 @@
-"""Interactive shell surface for the MitoCode command line interface.
+"""Interactive terminal surface for the MitoCode CLI.
 
-:class:`CliUI` owns every piece of terminal output that is not pure formatting:
-the startup banner, tool call and result lines, the transient thinking/tool
-spinner, notes and warnings, the end-of-turn summary, and the prompt input.
-
-Two rules shape the design. First, all output goes through an injected
-:class:`rich.console.Console`, so tests read a ``StringIO`` instead of a real
-terminal. Second, input goes through an injected prompt session; ``ask`` and
-:meth:`CliUI.read_prompt` only toggle :attr:`CliUI.prompt_active` and let
-``EOFError``/``KeyboardInterrupt`` reach the caller, because the REPL decides
-whether either means "exit".
-
-:attr:`CliUI.terminal_busy` is the separate, shared ownership flag for *every*
-input surface -- REPL prompt, approval prompt and question panel. The question
-panel is a ``prompt_toolkit`` ``Application`` that bypasses ``ask``, so
-``prompt_active`` alone cannot keep a second surface from opening on top of it.
-Surfaces that cannot wait claim the terminal and are denied when it is held;
-the REPL, which can wait, uses :meth:`CliUI.wait_for_terminal` first.
-
-Spinners are :class:`rich.live.Live` renderables marked transient, so they leave
-no residue once stopped. Rich suppresses live output on a non-interactive
-console, which is why tests only exercise their lifecycle and never assert on
-animation frames.
+`CliUI` renders banners, tool and result lines, spinners, turn summaries, and
+prompts, and tracks prompt and terminal ownership for input surfaces.
 """
 
 from __future__ import annotations
@@ -237,19 +217,12 @@ def _consume_task_result(task: "asyncio.Task[None]") -> None:
 class CliUI:  # pylint: disable=too-many-instance-attributes
     """Render the interactive CLI and own the prompt session.
 
-    One instance lives for the whole process. The event pump and the REPL share
-    it, which is why every visible state change funnels through these methods
-    rather than through raw ``console.print`` calls elsewhere.
-
     Attributes:
         console: Console every renderable is written to.
         verbose: When true, callers show full tool output instead of previews.
         stream: Renderer for streamed assistant text.
-        prompt_active: Whether a prompt is currently asking for input; approval
-            requests read this to refuse stealing the input line.
-        terminal_busy: Whether some input surface currently owns the terminal.
-            Distinct from :attr:`prompt_active` so that the question panel,
-            which never opens a line prompt, can still claim exclusive input.
+        prompt_active: Whether a line prompt is currently waiting for input.
+        terminal_busy: Whether an input surface currently owns the terminal.
         agent_count: Number of live agents shown in the prompt toolbar.
     """
 

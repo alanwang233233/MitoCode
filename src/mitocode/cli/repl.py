@@ -1,38 +1,7 @@
-"""Interactive read-eval-print loop: turns, signals and exit for the CLI.
+"""Interactive read-eval-print loop: turns, signals, and exit for the CLI.
 
-:class:`Repl` is the only component that decides when a turn ends, what
-``Ctrl+C`` means and when the process stops.  Everything it needs is injected:
-the shared :class:`~mitocode.cli.state.CliState`, the terminal surface
-(:class:`~mitocode.cli.ui.CliUI`), the single
-:class:`~mitocode.cli.pump.EventPump` task and the optional approver.
-
-Three rules shape the loop.
-
-**The pump outlives the turn.**  :class:`Repl` never creates, cancels or awaits
-the pump task; the application owns it for the whole process.  A turn only
-calls :meth:`EventPump.wait_idle` before printing its summary, which is what
-keeps the last streamed token from being dropped when the prompt returns.
-
-**Cancellation is cooperative.**  ``Ctrl+C`` during a turn marks the session
-cancelled *and* cancels its orchestrator task.  The runtime then synthesises a
-result for the in-flight tool, so the history stays valid and the user can keep
-talking without ``/clear``.  ``Ctrl+C`` at the prompt is prompt_toolkit's
-``KeyboardInterrupt``: the first one only warns, and a second one within
-:data:`CTRL_C_WINDOW` exits.  ``Ctrl+D`` (``EOFError``) always exits.
-
-**Input is replayed through one path.**  Optionally the ``--initial-prompt``
-message is submitted first, then every prompt line is either empty (ignored),
-a slash command (:func:`~mitocode.cli.commands.dispatch`) or a user turn.
-A command or turn failure is logged and reported but never ends the process:
-only ``/exit``, ``/quit``, EOF or the double ``Ctrl+C`` stop the loop, which
-returns ``0``.  ``KeyboardInterrupt`` and ``CancelledError`` are not failures
-and keep propagating.
-
-**Every turn ends with a session save.**  After the counters are updated, the
-turn asks the state's :class:`~mitocode.cli.sessions.SessionManager` (when one
-is wired) to persist the tree and trigger background title generation, so a
-crash between prompts still leaves an up-to-date record on disk; a manager
-without persistence support is skipped silently.
+`Repl` reads prompt input, dispatches slash commands or user turns, handles
+Ctrl+C/Ctrl+D, and saves the session at the end of each turn.
 """
 
 from __future__ import annotations
@@ -63,23 +32,11 @@ CTRL_C_HINT = "Press Ctrl+C again to exit"
 class Repl:  # pylint: disable=too-many-instance-attributes
     """Run the input loop and execute one turn at a time.
 
-    One instance lives for the whole process.  It reads :attr:`CliState.main_id`
-    afresh on every turn because ``/clear`` may have replaced the main session
-    while a command ran, and it tracks only the *current* orchestrator task in
-    :attr:`_active_turn` so :meth:`handle_sigint` has something to cancel.
-
     Attributes:
-        state: Mutable process state the loop reads and updates.
-        ui: Terminal surface input is read from and output is rendered through.
-        pump: Event pump whose idle state gates the turn summary.
-        approver: Approval object forwarded to slash commands, or ``None``.
-        _active_turn: Orchestrator task of the running turn, or ``None``.
-        _shutdown: Set once the loop must stop (second ``Ctrl+C`` or ``/exit``).
-        _last_ctrl_c_at: Monotonic timestamp of the last ``Ctrl+C``; a value
-            far in the past so the first press never exits.
-        _cancel_requested: Whether :meth:`handle_sigint` -- not the caller --
-            cancelled the current turn.  Only that cancellation is swallowed;
-            any other one is a shutdown request and keeps unwinding.
+        state: Process state the loop reads and updates.
+        ui: Terminal surface for input and output.
+        pump: Process-wide event pump whose idle state gates each turn summary.
+        approver: Optional approval object forwarded to slash commands.
     """
 
     def __init__(
@@ -154,18 +111,11 @@ class Repl:  # pylint: disable=too-many-instance-attributes
         return 0
 
     async def _handle_line(self, line: str) -> None:
-        """Route one submitted line to a command or a turn.
+        """Route one submitted line to a command or a user turn.
 
-        Blank lines are ignored: an accidental Enter must not spend a request.
-        A line starting with ``/`` is a command, and only a command that asks to
-        exit actually stops the loop; an unknown command already printed its
-        error and the REPL continues.
-
-        The method is total for ordinary failures: an exception raised by a
-        command handler or by a turn is logged and reported through ``ui.error``
-        instead of escaping :meth:`run`, because a failed request is not a reason
-        to kill the CLI.  ``KeyboardInterrupt`` and ``CancelledError`` are
-        ``BaseException`` and deliberately keep propagating.
+        Ignores blank lines. Command and turn failures are logged and reported
+        through `ui.error` instead of raising; `KeyboardInterrupt` and
+        `CancelledError` propagate.
 
         Args:
             line: Raw text submitted at the prompt.

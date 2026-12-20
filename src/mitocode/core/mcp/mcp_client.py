@@ -1,18 +1,7 @@
-"""Connection lifecycle for a single MCP server.
+"""Connection lifecycle and tool invocation for a single MCP server.
 
-:class:`McpClient` owns one server connection: it opens the transport, caches
-the tool catalogue the server advertises, and invokes tools by name.  It
-deliberately owns *only* the connection — assembling a set of servers and
-deciding which ones to start is a later layer's job.
-
-The asymmetry that shapes this module is between :meth:`McpClient.connect` and
-:meth:`McpClient.call_tool`.  Connecting is a *best-effort* operation: a server
-that is down, misconfigured or simply slow must not abort the startup of the
-servers that do work, so :meth:`connect` records the failure into
-:attr:`McpClient.state` and :attr:`McpClient.last_error` and returns ``False``
-instead of raising.  Invoking a tool, by contrast, is a direct answer to a
-direct request from the model, so :meth:`call_tool` raises
-:class:`MitoCodeMcpToolCallError` and lets the caller decide what to do.
+`McpClient` owns one server connection: opening the transport, caching the
+advertised tool catalogue, and invoking tools by name.
 """
 
 import asyncio
@@ -109,27 +98,16 @@ def _scrub_endpoint_run(match: "re.Match[str]") -> str:
 
 
 def _scrub_endpoint(text: str) -> str:
-    """Cut credentials out of any endpoint quoted in *text*.
+    """Replace credentials in any endpoint quoted in *text* with ``_REDACTED``.
 
-    A remote MCP endpoint may legitimately carry a secret in its userinfo, its
-    query string or its fragment — ``?access_token=…`` is common enough that
-    :class:`~mitocode.core.mcp.mcp_config.McpServerConfig` has to accept it
-    — and a handshake failure routinely quotes the endpoint it was made
-    against, in text that reaches the TUI error pane and the log.  The MCP SDK
-    strips the same parts from the URLs *it* builds, but nothing strips them
-    from text a remote server chose to write.
-
-    The scrub is deliberately URL-shaped rather than blanket: host, path and
-    the exception's own type survive, so the message still says which endpoint
-    failed, and a message that merely mentions a host, or nothing at all, is
-    left byte-identical.
+    Userinfo, query and fragment are removed while scheme, host, port and path
+    are kept. Text without a matching endpoint is returned unchanged.
 
     Args:
-        text: Error text as reported, possibly quoting an endpoint.
+        text: Error text that may quote an endpoint.
 
     Returns:
-        The same text with every endpoint's userinfo, query and fragment
-        replaced by :data:`_REDACTED`.
+        The text with endpoint credentials redacted.
     """
     return _ENDPOINT_RUN.sub(_scrub_endpoint_run, text)
 
@@ -204,32 +182,15 @@ class McpClient:
     async def connect(self) -> bool:
         """Open the connection and cache the server's tool catalogue.
 
-        Failures are recorded rather than raised: an unreachable server must not
-        take down the servers that are reachable.  Callers read :attr:`state` or
-        the return value to find out what happened.
-
-        The timeout path deliberately closes the client rather than merely
-        abandoning the await.  FastMCP's ``StdioTransport`` spawns its subprocess
-        inside a *detached* task and the calling coroutine only waits on that
-        task's ready event, so cancelling our await — which is all
-        ``asyncio.wait_for`` does — leaves the transport's connect task running
-        and the child process alive as an orphan.  Only ``Client.close()`` sets
-        the transport's stop event and tears down the process group.
-
-        Cancellation is the same story with a different trigger: ``Ctrl-C``, a
-        TUI shutdown or an enclosing ``wait_for`` delivers
-        :class:`asyncio.CancelledError`, which derives from ``BaseException``
-        and so bypasses an ``except Exception`` handler entirely.  It is caught,
-        cleaned up after and then re-raised — swallowing a cancellation is not
-        this method's call to make, but orphaning a subprocess is not an option
-        either.
+        Failures are recorded in `state` and `last_error` rather than raised.
+        Timeout and failure paths close the client so no subprocess is orphaned.
 
         Returns:
-            ``True`` when the client is connected and its tools are cached,
-            ``False`` otherwise.
+            ``True`` when connected and tools are cached, ``False`` otherwise.
 
         Raises:
-            asyncio.CancelledError: If the caller cancels the connection.
+            asyncio.CancelledError: If the caller cancels the connection; cleanup
+                runs before the cancellation is re-raised.
         """
         if self._state is McpConnectionState.CONNECTED:
             return True
@@ -275,21 +236,10 @@ class McpClient:
         return True
 
     async def _force_close(self) -> List[str]:
-        """Tear the connection down, swallowing but reporting cleanup errors.
-
-        Shared by the failure path of :meth:`connect` and by
-        :meth:`disconnect` so there is exactly one way to release a connection.
-        The handles are dropped before the awaits so that a transport which
-        raises while closing still leaves the object in a clean state.
-
-        The collected errors are *returned* rather than written to
-        :attr:`last_error` here, because the two callers owe that attribute
-        different things: :meth:`disconnect` records them, while
-        :meth:`connect` is about to overwrite it with the failure that triggered
-        the cleanup and can only append them to that.
+        """Close the connection and drop its handles, returning cleanup errors.
 
         Returns:
-            One description per handle that could not be released, empty when
+            One description per handle that could not be released; empty when
             the teardown was clean.
         """
         client = self._client
@@ -317,39 +267,11 @@ class McpClient:
         return errors
 
     async def disconnect(self) -> None:
-        """Close the connection if one is open.  Idempotent.
+        """Close the open connection and clear its state. Idempotent.
 
-        Errors raised while closing are swallowed and recorded in
-        :attr:`last_error` rather than propagated, because a failing teardown
-        must not prevent the remaining servers from being shut down — *unless*
-        they are not an :class:`Exception`.  A :class:`BaseException` that is
-        neither one nor a cancellation — a framework's shutdown signal — keeps
-        travelling, because recording it away would silently downgrade the
-        second Ctrl-C or the enclosing cancellation that caused it, and
-        :attr:`last_error` stays untouched rather than blaming a cleanup
-        problem that never happened.
-
-        The teardown is shielded for the same reason :meth:`connect`'s is: a
-        *repeat* cancellation — a second Ctrl-C, or an enclosing ``wait_for``
-        firing in the same tick — must not interrupt ``Client.close()`` midway
-        and leave stdio's detached connect task holding the child process alive.
-        That holds as long as the event loop outlives the cancellation, which is
-        as far as :func:`asyncio.shield` reaches: a loop torn down with the
-        teardown still in flight cancels it like any other await, and the second
-        Ctrl-C is often about to bring that about.  Only the fact that ``close``
-        ran to completion tells a shielded teardown from a plain await; both
-        leave the handles cleared.
-
-        :attr:`state` is set before that await rather than after it, for the
-        same reason :meth:`_force_close` drops the handles before its own
-        awaits: the teardown counts as begun from the instant it starts, so a
-        caller cancelled part-way through it must not find a client still
-        reporting ``CONNECTED``.  That is not cosmetic — :meth:`connect` returns
-        early for a connected client, so the state left behind would hand the
-        next reconnect a client with no transport under it.  The state means
-        "closing", not "released": for the one iteration between the assignment
-        and ``_force_close``'s first statement the handles are still live, and
-        nothing observable runs inside that window.
+        Close errors are swallowed and recorded in `last_error`; non-`Exception`
+        cancellations propagate. `state` is set to `DISCONNECTED` before
+        teardown begins.
         """
         if self._stack is None and self._client is None:
             return
@@ -361,15 +283,12 @@ class McpClient:
     async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
         """Invoke *tool_name* on the connected server and render the result as text.
 
-        Whatever the server said about a failure is carried over as it wrote
-        it, which is what makes the error diagnosable — minus two scrubs, both
-        applied because this text is rendered into the TUI error pane and the
-        log: the arguments it quoted back, and the endpoint it names when a
-        call is refused.  Host, path and the exception's own type survive both.
+        Tool errors and exception text have argument payloads and endpoint
+        credentials redacted before being raised.
 
         Args:
-            tool_name: The tool's name **as advertised by the server**, without
-                the ``mcp__<server>__`` namespace prefix.
+            tool_name: The tool's name as advertised by the server, without the
+                ``mcp__<server>__`` namespace prefix.
             arguments: Keyword arguments to forward to the tool.
 
         Returns:
@@ -377,7 +296,8 @@ class McpClient:
 
         Raises:
             MitoCodeMcpToolCallError: If the client is not connected, the call
-                times out, or the server reports a tool error.
+                times out, the server reports a tool error, or the transport
+                fails.
         """
         server = self._config.name
         client = self._client

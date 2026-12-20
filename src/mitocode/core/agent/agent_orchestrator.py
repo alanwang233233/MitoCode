@@ -51,26 +51,20 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         workspace: Optional[Path] = None,
         skills_catalogue: Optional[str] = None,
     ):
-        """Create an orchestrator.
+        """Initialize the orchestrator.
 
         Args:
-            tool_manager: Optional registry every new session snapshots.
-            default_provider: Provider used by sessions that do not pass one.
-            system_prompt: Role instructions seeded into every session this
-                orchestrator creates, including child agents. An explicit
-                ``system_prompt`` passed to :meth:`create_session` wins.
-            redact_secrets: Literal secret values (e.g. the configured API
-                key) scrubbed from error messages and error logs alongside the
-                ``sk-`` pattern. Blank entries are ignored.
-            workspace: Workspace root substituted into a template's
-                ``{workspace}`` placeholder. ``None`` leaves the placeholder
-                visible: a caller with no workspace has no path to put there.
-            skills_catalogue: The rendered skill catalogue (or the
-                empty-catalogue note) a template persona's ``{skills}`` slot
-                takes when one is replayed onto a new session.  ``None`` --
-                the default -- leaves the slot untouched: a caller with no
-                catalogue has nothing to put there, and silently deleting the
-                slot would hide that.
+            tool_manager: Tool registry snapshotted by new sessions.
+            default_provider: Provider used when `create_session` omits one.
+            system_prompt: Default system prompt for new sessions; an
+                explicit `system_prompt` passed to `create_session` wins.
+            redact_secrets: Literal secrets scrubbed from error messages and
+                logs in addition to `sk-` keys. Blank entries are ignored.
+            workspace: Workspace root substituted for `{workspace}` in
+                templates; `None` leaves the placeholder unchanged.
+            skills_catalogue: Rendered skills catalogue substituted for
+                `{skills}` when replaying templates; `None` leaves the
+                placeholder unchanged.
         """
         self._sessions: Dict[int, AgentSession] = {}
         self._tasks: Dict[int, asyncio.Task | None] = {}
@@ -171,33 +165,28 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         template: AgentTemplate | None = None,
         **session_kwargs,
     ) -> AgentSession:
-        """Create a new :class:`AgentSession` and register it.
+        """Create, register, and return a new `AgentSession`.
 
-        This is the single entry point for session construction: it validates
-        the provider and parent, allocates an id, wires up the tree structure
-        (``parent_id`` / ``sub_agent_ids``) and pushes a tree sync event.
+        Allocates an id, wires parent/child links, and pushes a tree sync
+        event.
 
         Args:
             name: Display name for the agent.
-            provider: Chat provider instance. Falls back to the orchestrator's
-                default_provider if not given.
+            provider: Chat provider; defaults to the orchestrator's provider.
             description: Optional description shown in the tree.
-            parent_id: If set, the new session becomes a child of this node.
-            template: Optional agent template whose ``session_autoload`` blocks
-                are replayed into the new session before it is registered. Its
-                first block replaces the session's system prompt when that
-                block is a system message; see
-                :func:`~mitocode.core.agent.template.apply.apply_template`.
-            **session_kwargs: Forwarded to :class:`AgentSession`. The
-                orchestrator's ``system_prompt`` is used unless the caller
-                passes one explicitly.
+            parent_id: Parent session id; must reference an existing session.
+            template: Optional template whose `session_autoload` blocks are
+                replayed before registration. If its first block is a system
+                message, it replaces the session's system prompt.
+            **session_kwargs: Forwarded to `AgentSession`. Uses the
+                orchestrator's `system_prompt` unless provided.
 
         Returns:
-            The newly created, already registered :class:`AgentSession`.
+            The newly created session.
 
         Raises:
-            ValueError: If no provider is available, or parent_id references
-                a non-existent session.
+            ValueError: If no provider is available or `parent_id` does not
+                exist.
         """
         if provider is None:
             provider = self._default_provider
@@ -286,27 +275,22 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
     async def restore_tree(
         self, agents: Sequence[Mapping[str, Any]]
     ) -> Dict[int, AgentSession]:
-        """Rebuild sessions from persisted records, keeping their original ids.
+        """Rebuild sessions from persisted records using their original ids.
 
-        The registry is assumed empty (the caller has just run
-        :meth:`reset_sessions`).  Sessions are constructed in two passes:
-        first every session object with its original id, then the tree
-        wiring derived from ``parent_id``, so a record may list children
-        before its parent.  The counter restarts above the largest
-        restored id.
+        The session registry is expected to be empty. Sessions are created
+        before parent-child links are applied, so child records may precede
+        parents. The id counter is set above the largest restored id.
 
         Args:
-            agents: Mapping records each carrying ``agent_id`` (int) and
-                ``parent_id`` (``None`` or an id present in *agents*), plus
-                optional ``name`` and ``description``.  Messages are NOT
-                restored here; the caller fills them afterwards.
+            agents: Records containing `agent_id` and optional `parent_id`,
+                `name`, and `description`. Messages are not restored.
 
         Returns:
-            Restored sessions keyed by their original agent id.
+            Restored sessions keyed by original agent id.
 
         Raises:
-            ValueError: On an empty list, duplicate ids, a missing parent,
-                or a cycle in the parent chain.
+            ValueError: If the list is empty, ids are duplicated, a parent is
+                missing, a parent cycle exists, or no default provider is set.
         """
         records: List[Mapping[str, Any]] = list(agents)
         if not records:
@@ -434,36 +418,22 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         source: str = "",
         on_delivered: Optional[Callable[[], None]] = None,
     ) -> Optional[SystemEvent]:
-        """Queue a System Event for *agent_id*, waking it if it is idle.
+        """Queue a System Event for `agent_id` and wake the session if idle.
 
-        This is the component-facing entry point: a Background task or any
-        other producer calls it without knowing whether the agent is
-        currently thinking, calling a tool, or sitting idle.
-
-        * A session that is not idle only receives the event into its
-          buffer; the runtime injects it at the next safe point (after tool
-          results, or after the current turn finishes).  A running turn is
-          never cancelled.
-        * An idle session is injected immediately as a user prompt and a new
-          run task is started, so the agent reacts to the event without
-          waiting for the user to type anything.
-
-        Synchronous by design so producers such as the Background registry
-        can call it from settlement paths without introducing an await point
-        between deciding an event is owed and posting it.  When no event loop
-        is running the event is only buffered: no run can be started outside
-        a loop.
+        A busy session buffers the event for injection at its next safe point
+        without cancelling the current turn. An idle session receives the
+        prompt immediately and starts a new run. If no event loop is running,
+        the event is only buffered.
 
         Args:
             agent_id: Target session id.
             content: Prompt fragment to inject.
             source: Optional producer label for diagnostics.
             on_delivered: Optional callback fired once when the event is
-                actually injected (immediately for an idle wake).
+                injected.
 
         Returns:
-            The queued :class:`SystemEvent`, or ``None`` when no session is
-            registered under *agent_id* (nothing is buffered in that case).
+            The queued `SystemEvent`, or `None` if the session does not exist.
         """
         session = self._sessions.get(agent_id)
         if session is None:
@@ -477,26 +447,19 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
     def _deliver_pending_if_idle(
         self, agent_id: int, session: AgentSession, *, allow_error: bool = False
     ) -> bool:
-        """Inject buffered events into an idle session and wake it.
+        """Inject buffered events into an idle session and start a run.
 
-        Wakeable states are :attr:`AgentState.IDLE` and
-        :attr:`AgentState.FINISHED` — an agent that is available or just
-        completed a normal turn.  ``RUNNING`` is busy (the runtime owns the
-        next injection point), and ``CANCELLED`` stops are never restarted
-        automatically: an event that arrives after the user stopped the agent
-        stays buffered until the next explicit user message.  ``ERROR`` is
-        likewise not restarted by external posts, except when *allow_error*
-        is set by a run's own failure cleanup so an event queued during the
-        failed request is not stranded.
+        Wakes `IDLE` and `FINISHED` sessions, plus `ERROR` sessions when
+        `allow_error` is true. Returns `False` while a run task is active, for
+        `RUNNING` or `CANCELLED` sessions, or when no event loop is running.
 
         Args:
-            agent_id: Session id whose run task slot to inspect.
-            session: The session to wake.
-            allow_error: Permit waking an ``ERROR`` session (used by failed
-                run cleanup).
+            agent_id: Session id whose task slot to inspect.
+            session: Session to wake.
+            allow_error: Permit waking an `ERROR` session.
 
         Returns:
-            ``True`` when events were injected and a new run task scheduled.
+            `True` if events were injected and a run task scheduled.
         """
         task = self._tasks.get(agent_id)
         if task is not None and not task.done():
@@ -732,22 +695,12 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
                 self._deliver_pending_if_idle(agent_id, session, allow_error=True)
 
     def _emit_synthetic_cancel(self, agent_id: int, cancel_event_seen: bool) -> None:
-        """Queue the cancellation event a hard task kill never let the runtime yield.
-
-        ``task.cancel()`` injects ``CancelledError`` straight into whatever the
-        turn was awaiting, so the runtime's cooperative checkpoints never run
-        and no ``system.cancelled`` event is yielded; the consumer would never
-        learn that the turn ended. The event is synthesised here instead,
-        exactly once per run: when the cooperative path already yielded one,
-        *cancel_event_seen* is ``True`` and nothing is queued, so the consumer
-        never sees a duplicate. ``put_nowait`` is used because awaiting inside
-        a cancelled task's handler would let a second cancellation abort the
-        emit.
+        """Queue a `system.cancelled` event if the runtime did not yield one.
 
         Args:
-            agent_id: Id of the agent whose turn was cancelled.
-            cancel_event_seen: Whether the runtime already yielded its own
-                ``system.cancelled`` event during this run.
+            agent_id: Id of the cancelled agent.
+            cancel_event_seen: Whether the runtime already yielded
+                `system.cancelled` during this run.
         """
         if cancel_event_seen:
             return

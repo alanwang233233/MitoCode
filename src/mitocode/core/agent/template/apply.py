@@ -1,35 +1,4 @@
-"""Replaying an agent template's blocks into a live session.
-
-The orchestrator builds a session and then hands it here, so a template is a
-*seed* rather than a constructor argument: :class:`~mitocode.core.agent.agent_session.AgentSession`
-keeps its single, tested construction path, and everything a template needs to
-change is reachable through the message list it already exposes.
-
-The blocks are rebuilt rather than replayed through the session's streaming
-API.  ``append_assistant_delta`` and friends exist to accumulate *streamed*
-deltas and carry side effects — a fresh cancellation event, a pending-reasoning
-buffer — that a template has no business touching.  Building the three block
-types directly is the whole replay and leaves no state behind.
-
-Only the **first** block can replace the session's system prompt.  A template
-whose first block is ``text`` with ``role="system"`` is asserting the whole
-persona (the shipped ``general`` template is exactly that); one whose system
-text appears later is ordinary history, because a persona in the middle of a
-conversation is a message, not an identity.
-
-The three message-block types are imported from
-:mod:`~mitocode.core.agent.agent_session` under their underscored names on
-purpose.  They are the package-level contract -- ``mitocode.core.agent``
-re-exports all three -- and the alternative would be a second, parallel block
-implementation that converts into the first one at the cost of a copy and a
-divergence waiting to happen.
-
-Every replayed block is tagged ``from_template = True``.  The transcript keeps
-one block type per role, but a reader that asks "what has this agent produced"
-must be able to tell a prepared turn from a generated one; saving and restoring
-a session drops the tag, which is correct in the other direction: a restored
-transcript is history the agent did live through, not a seed.
-"""
+"""Replay an agent template's message blocks into a live session."""
 
 from pathlib import Path
 import re
@@ -56,24 +25,19 @@ def apply_template(
     workspace: Optional[Path] = None,
     skills_catalogue: Optional[str] = None,
 ) -> None:
-    """Seed *session* with *template*'s blocks.
+    """Seed `session` with `template`'s blocks.
+
+    Replayed blocks are tagged `from_template = True`. If the first block is
+    a system text message, it replaces the session's existing system prompt
+    and system messages.
 
     Args:
-        session: A session that has already been constructed.  Its existing
-            system prompt is kept unless the template declares its own as the
-            first block, in which case that block replaces it.
-        template: The template to replay.  Its blocks were validated at
-            discovery time, so a tool call here always has an id and every
-            result answers one.
-        workspace: Substituted into ``{workspace}`` in text blocks.  ``None``
-            leaves the placeholder visible rather than deleting it.
-        skills_catalogue: The rendered catalogue (or empty-catalogue note)
-            substituted into ``{skills}`` in text blocks.  ``None`` leaves
-            the slot visible: a caller with no catalogue has nothing to put
-            there, and silently deleting it would hide that.
-
-    Returns:
-        ``None``.  The session is modified in place.
+        session: Constructed session modified in place.
+        template: Validated template to replay.
+        workspace: Value for `{workspace}` in text blocks; `None` leaves the
+            placeholder visible.
+        skills_catalogue: Value for `{skills}` in text blocks; `None` leaves
+            the placeholder visible.
     """
     blocks: List[Any] = [
         _build_block(raw, workspace, session.agent_id, skills_catalogue)
@@ -122,28 +86,20 @@ def _build_block(
     agent_id: int,
     skills_catalogue: Optional[str],
 ) -> Any:
-    """Build one internal message block from a validated template block.
+    """Build an internal message block from a validated template block.
 
     Args:
-        raw: A block as normalised by
-            :func:`~mitocode.core.agent.template.template_json.parse_template_json`.
-        workspace: Substituted into ``{workspace}`` in text blocks.
-        agent_id: The replaying session's id, substituted into ``{id}`` in
-            text blocks; negative when the session has none, which leaves the
-            placeholder visible.
-        skills_catalogue: Substituted into ``{skills}`` in text blocks;
-            ``None`` leaves the slot visible.
+        raw: Normalised block from `parse_template_json`.
+        workspace: Value for `{workspace}`.
+        agent_id: Session id for `{id}`; negative leaves it visible.
+        skills_catalogue: Value for `{skills}`; `None` leaves it visible.
 
     Returns:
-        The corresponding internal block, ready to append to
-        ``session.messages``.
+        The corresponding internal message block.
 
     Raises:
-        ValueError: The block declares a kind the parser does not produce.
-            Unreachable for a template that came from discovery.
-        KeyError: The block is missing a field the parser guarantees.  Only a
-            hand-built :class:`AgentTemplate` can reach this: every template
-            read from disk was normalised before it was admitted.
+        ValueError: If the block kind is unsupported.
+        KeyError: If a required field is missing.
     """
     kind = raw.get("kind")
     if kind == "text":

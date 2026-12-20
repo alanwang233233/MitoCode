@@ -1,58 +1,8 @@
-"""One call that publishes the thirteen built-in tools onto a ``ToolManager``.
+"""Register the thirteen built-in tools on a `ToolManager`.
 
-The tool modules in this package each export plain coroutine functions --
-``read``, ``bash``, ``spawn_agent`` and so on.  None of them knows what name
-it will be published under or what the model will be told about it: that is
-registration's job, and this module is the single place it happens.  The
-whole model-facing surface is fixed here, in one table, in the order the
-tools are published to the registry:
-
-* the registered name (``Read``, ``Glob``, ``Agent`` ...), which is what the
-  model calls, what the mini-DSL behind ``Background`` dispatches on, and
-  what the TUI labels;
-* the tool function from its module;
-* a human-facing and an agent-facing description.  The agent doc is written
-  for a model that has never seen this workspace: it states the argument
-  semantics, the refusal behaviours and the error shapes, because the model
-  has no other source for any of that;
-* the display action and display parameter the TUI styles a tool call with.
-
-Three behaviours are the point of the function, and each is deliberate.
-
-**Attempt all thirteen; return all thirteen.**  The returned list holds the
-names *attempted*, not the names that landed.  A name skipped because it was
-already taken is still reported, so the caller always sees the full intent,
-and a skip is visible in the log -- never as a silently shrunken list that
-the caller would have to diff against a hard-coded thirteen to notice.
-
-**Refuse to clobber.**  ``ToolManager.register`` overwrites by name
-silently, and the order between user tools and built-ins is not controlled:
-a user tool named ``Read`` registered first must survive, and so must ours
-when the order is reversed.  A name that already has a registration is
-skipped with a warning and the other twelve still land.  Nothing here ever
-unregisters or replaces anything.
-
-**Schemas stay annotation-derived.**  ``parameters_schema`` is never passed:
-``ToolManager.register`` derives each tool's JSON Schema from the function
-signature, and a hand-written copy would drift from that signature the first
-time either changed.  The defaults a reader might pin -- ``Read``'s line
-window, ``Grep``'s ``output_mode`` enum, ``Bash``'s timeout -- are the
-signatures' own defaults, read straight off the functions.  One wrinkle the
-registry cannot see past: the agent and background tool modules opt into
-``from __future__ import annotations``, so their five tools carry PEP 563
-*string* annotations, and the schema builder refuses those.  Registration
-therefore resolves the strings to the types they already name -- see
-:func:`_resolve_string_annotations` -- so the registry's own derivation path
-stays the only path a schema travels.
-
-When *context* is given it is installed with
-:func:`~mitocode.core.tool.builtin.context.set_current`, so the module-level
-current context is live for tools that read it lazily, and its
-``tool_manager`` is filled in when still unset, so ``Background`` can resolve
-the mini-DSL against this registry.  With no *context* nothing is installed
-here: :func:`~mitocode.core.tool.builtin.context.current` lazily creates and
-caches a default at the first tool call, which is the documented fallback
-for REPL and test use.
+`register_builtin_tools` publishes each tool with its model-facing name,
+descriptions, and display metadata, skipping names already registered, and
+resolves string annotations so schemas derive from function signatures.
 """
 
 from __future__ import annotations
@@ -337,32 +287,15 @@ _BUILTIN_TOOLS: Tuple[Tuple[str, Callable[..., Any], str, str, str, str], ...] =
 
 
 def _resolve_string_annotations(func: Callable[..., Any]) -> None:
-    """Evaluate any PEP 563 string annotations on *func*'s underlying tool.
+    """Resolve PEP 563 string annotations on *func*'s underlying tool function.
 
-    ``agent_tools`` and ``background_tools`` opt into
-    ``from __future__ import annotations``, so the five tools they export
-    carry their parameter annotations as *strings* -- ``"Optional[int]"``
-    rather than ``Optional[int]``.  The schema builder in ``ToolManager``
-    reads raw ``inspect.signature`` annotations and refuses strings, which
-    would make registration of those five tools impossible without either
-    hand-writing schemas (banned here: they drift) or resolving the strings.
-
-    Resolution is the faithful spelling of what is already there:
-    :func:`typing.get_type_hints` evaluates each string in the tool module's
-    own namespace -- the same namespace the interpreter would use -- and the
-    resulting annotations dictionary is rebound onto the tool.  No parameter
-    name, kind, default or order changes, and the tools never read their
-    annotations at runtime, so behaviour is untouched; the strings and the
-    types are two spellings of one signature.  The wrapper's own copy is
-    rebound too, because ``functools.wraps`` shares the dictionary by
-    reference and a stale string copy on the wrapper would mislead any
-    introspection that does not follow ``__wrapped__``.
-
-    Idempotent: a second call finds no strings and rebinds nothing.
+    Evaluates string annotations in the tool module's namespace and rebinds the
+    result on the tool and any wrapper. Idempotent; does not change the
+    signature or runtime behaviour.
 
     Args:
-        func: The registered callable -- the ``tool_boundary`` wrapper, whose
-            ``__wrapped__`` chain leads to the raw tool coroutine.
+        func: Registered callable, possibly a `tool_boundary` wrapper whose
+            `__wrapped__` chain leads to the raw tool coroutine.
     """
     raw = inspect.unwrap(func)
     annotations = getattr(raw, "__annotations__", None)
@@ -379,41 +312,22 @@ def _resolve_string_annotations(func: Callable[..., Any]) -> None:
 def register_builtin_tools(
     tool_manager: ToolManager, context: Optional[ToolContext] = None
 ) -> list[str]:
-    """Register all thirteen built-in tools on *tool_manager* in one call.
+    """Register all thirteen built-in tools on *tool_manager* in order.
 
-    Every built-in in :data:`_BUILTIN_TOOLS` is attempted in order.  A name
-    that already has a registration on *tool_manager* is skipped with a
-    warning instead of being overwritten -- ``ToolManager.register``
-    replaces by name silently, and the order between user tools and
-    built-ins is not controlled, so a user tool named ``Read`` must survive
-    a registration that happens after it.  The other twelve are registered
-    normally, and no name is ever unregistered or replaced here.
-
-    Each tool's JSON Schema is derived from its function signature by the
-    registry; ``parameters_schema`` is deliberately never passed, so the
-    schema cannot drift from the signature it describes.  Because two of the
-    tool modules opt into ``from __future__ import annotations``, the string
-    annotations their five tools carry are first resolved to the types they
-    name (see :func:`_resolve_string_annotations`) -- without that, the
-    registry's schema builder would refuse them.
+    Existing registrations under a built-in name are skipped with a warning and
+    left untouched. Each tool's JSON Schema is derived from its function
+    signature after resolving any string annotations.
 
     Args:
-        tool_manager: The registry to publish the tools onto.  Existing
-            registrations under any built-in name are left untouched.
-        context: The :class:`ToolContext` the tools should read their world
-            from.  When given, it is installed with
-            :func:`~mitocode.core.tool.builtin.context.set_current` and its
-            ``tool_manager`` is pointed at *tool_manager* when still unset,
-            so ``Background`` can resolve the mini-DSL against this
-            registry.  When ``None``, nothing is installed here and
-            :func:`~mitocode.core.tool.builtin.context.current` lazily
-            creates a default at the first tool call.
+        tool_manager: Registry to publish the tools onto.
+        context: Optional `ToolContext` to install with `set_current`. When
+            given and its `tool_manager` is unset, sets it to *tool_manager*.
+            When `None`, nothing is installed and `current` creates a default
+            lazily.
 
     Returns:
-        The thirteen attempted names in registration order -- including any
-        skipped because the name was already taken.  The list is therefore
-        the caller's record of full intent rather than a report of what
-        landed; a skip is visible only in the log.
+        The thirteen attempted names in registration order, including names
+        skipped because they were already taken.
     """
     if context is not None:
         if context.tool_manager is None:

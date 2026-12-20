@@ -1,14 +1,4 @@
-"""Locate the configuration file a caller should open.
-
-The manager answers one question: for a given name, is the project copy or the
-global copy the one to use?  It never parses a file, never merges values and
-never caches the answer -- every call inspects the disk, so two processes and
-two workspaces cannot disagree about which file is current.
-
-Paths are handled with :mod:`pathlib` throughout.  Nothing here joins strings
-with a separator, calls ``chmod`` or relies on a POSIX-only primitive, so the
-same code runs unchanged on Windows, macOS and Linux.
-"""
+"""Resolve configuration file paths with project-first, global-second precedence."""
 
 from __future__ import annotations
 
@@ -81,23 +71,17 @@ def default_global_dir(
 
 
 def _relative_name(name: str) -> Path:
-    """Validate *name* as a path relative to a configuration directory.
-
-    The check is deliberately structural rather than a string comparison:
-    :meth:`pathlib.Path.parts`, :meth:`~pathlib.Path.is_absolute` and
-    :attr:`~pathlib.Path.drive` already understand the separators, drive
-    letters and UNC prefixes of the current platform.
+    """Validate `name` as a relative configuration file path.
 
     Args:
-        name: Configuration file name, for example ``"provider.json"`` or
-            ``"secret/provider.json"``.
+        name: Relative configuration file name, e.g. `"provider.json"`.
 
     Returns:
         The validated relative path.
 
     Raises:
-        MitoCodeConfigPathError: The name is empty, absolute, carries a drive
-            or contains a ``..`` segment.
+        MitoCodeConfigPathError: If `name` is empty, absolute, has a drive, or
+            contains a `..` segment.
     """
     if not isinstance(name, str) or not name.strip():
         raise MitoCodeConfigPathError(
@@ -272,28 +256,26 @@ class ConfigManager:
         scope: ConfigScope = ConfigScope.AUTO,
         encoding: str = "utf-8",
     ) -> IO[str]:
-        """Open the selected copy, ready for a ``with`` statement.
+        """Open the selected configuration file.
 
-        A writing mode with ``AUTO`` targets the project copy and creates its
-        parent directory; only an explicit ``GLOBAL`` writes the user-level
-        copy, so a save never silently changes a file shared by every
-        workspace.
+        With `AUTO` and a writing mode, targets the project copy and creates
+        its parent directory. Only `GLOBAL` writes the global copy.
 
         Args:
             name: Relative configuration file name.
-            mode: Mode passed to :func:`open`.
+            mode: Mode passed to `open`.
             scope: Which copy to open.
-            encoding: Text encoding, UTF-8 by default on every platform.
+            encoding: Text encoding, UTF-8 by default.
 
         Returns:
             An open text handle owned by the caller.
 
         Raises:
-            MitoCodeConfigPathError: The name is not a safe relative path, or
-                a project path was requested without a workspace.
-            MitoCodeConfigNotFoundError: A read found neither copy.
-            MitoCodeConfigWriteError: The parent directory or the file could
-                not be created.
+            MitoCodeConfigPathError: If `name` is unsafe or a project path was
+                requested without a workspace.
+            MitoCodeConfigNotFoundError: If a read found neither copy.
+            MitoCodeConfigWriteError: If the parent directory or file could not
+                be created.
         """
         relative = _relative_name(name)
         if any(flag in mode for flag in "wax+"):

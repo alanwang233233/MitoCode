@@ -1,16 +1,7 @@
-"""Mutable runtime state shared by the CLI's REPL, event pump and commands.
+"""Mutable runtime state shared by the CLI's REPL, event pump, and commands.
 
-:class:`CliState` is the single holder of the objects that live for one CLI
-process: the parsed arguments, the workspace, the tool registry, the provider,
-the orchestrator, the MCP manager and the optional UI and approver.  Nothing in
-this module talks to a terminal or starts a task; it is a plain dataclass plus
-two derived values the REPL and the commands ask it for.
-
-The counters (:attr:`CliState.turn_count`, :attr:`CliState.tool_call_count` and
-:attr:`CliState.total_chars`) are maintained by the REPL and the event pump.
-:meth:`CliState.estimate_tokens` deliberately recomputes from the session's
-message blocks instead of trusting a running total: provider responses carry no
-usage, and a value derived from the history cannot drift from it.
+`CliState` holds the process-wide objects and counters for one interactive CLI
+session.
 """
 
 from __future__ import annotations
@@ -86,46 +77,20 @@ def _block_char_count(block: Any) -> int:
 
 @dataclass
 class CliState:  # pylint: disable=too-many-instance-attributes
-    """Runtime objects and counters for one interactive CLI session.
+    """Hold the runtime objects and counters for one interactive CLI session.
 
     Attributes:
-        args: Parsed command line arguments; ``Repl`` reads
-            ``args.initial_prompt`` from here.
+        args: Parsed command-line arguments.
         workspace: Workspace the agent operates in.
-        tool_manager: Registry backing ``/tools`` and MCP refreshes.
-        provider: Chat provider; ``/model`` reads and writes its
-            ``default_model``.
-        orchestrator: Agent registry used by ``/clear``, ``/agents`` and the
-            event pump's tree events.
-        mcp_manager: Connected MCP manager, or ``None`` when MCP is disabled.
-        tool_context: Built-in tools' shared context, kept for inspection.
-        skills_manager: Skills manager over the workspace root, with its
-            startup discovery already run; ``/skills`` reads and refreshes it.
-            Always wired by the app; ``None`` only in tests.
-        ui: Terminal surface, so objects that only receive a state can still
-            print.  ``CommandContext`` carries the same instance.
-        approver: Approval policy/cache, or ``None`` when approvals are not
-            interactive.  ``CommandContext`` carries the same instance.
-        log_path: File receiving the CLI's logs, shown by ``/log``.
-        main_id: Agent id of the interactive main session.  ``/clear`` replaces
-            it with the id of the new session.
-        turn_count: Completed turns in this process.
-        tool_call_count: Tool calls made by the main agent in this process.
-        total_chars: Characters streamed by the main agent, used for the
-            end-of-turn token estimate.
-        agents: Last tree snapshot received from the orchestrator.
-        mcp_error: Non-fatal MCP startup error, shown by ``/mcp`` and
-            ``/status``.
-        verbose: Whether full tool output is shown; ``/verbose`` toggles this
-            together with :attr:`ui`'s flag.
-        user_involved: Effective ultrateam User-Involved level mirrored into
-            the system prompt's ``User-Involved`` line; ``/involved`` updates
-            it.
-        session_manager: Owner of the current session's on-disk identity,
-            wired by the app after bootstrap; ``None`` in tests and before
-            the manager exists.
-        pump: The process-wide event pump, injected by the app right after
-            construction so session switches can drain it.
+        tool_manager: Registry of available tools.
+        provider: Chat provider and its active default model.
+        orchestrator: Agent registry and session tree.
+        main_id: Agent id of the interactive main session.
+        session_manager: Owner of the session's on-disk identity, if any.
+        pump: Process-wide event pump, if wired.
+        ui: Terminal surface, if wired.
+        approver: Approval policy/cache, if interactive.
+        verbose: Whether full tool output is shown.
     """
 
     args: "CliArgs"

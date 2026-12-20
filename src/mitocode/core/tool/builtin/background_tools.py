@@ -1,67 +1,7 @@
-"""The ``Background`` and ``BackgroundResult`` tools.
+"""``Background`` and ``BackgroundResult`` built-in tools.
 
-A long call — a test suite, a build, a large search — blocks the agent that
-asked for it for as long as it runs.  ``Background`` is the escape hatch: it
-takes one line of the tool-call mini-DSL, ``Bash("python -m pytest test/")``,
-hands the parsed call to
-:class:`~mitocode.core.tool.builtin.background.BackgroundRegistry` as a
-detached task, and returns a ``bg_<n>`` handle without waiting.
-``BackgroundResult`` redeems the handle later, and the registry's delivery
-path (see :mod:`~mitocode.core.tool.builtin.background`) announces the
-outcome on its own once the calling agent goes idle.
-
-Three decisions in here are load-bearing, and none of them is obvious from
-the method bodies.
-
-**``Background`` never blocks, and its ``timeout`` is a ceiling, not a
-wait.**  There is no code path that awaits the detached call.  The tool
-returns the handle the instant the registry schedules the task, which is the
-whole reason ``BackgroundResult`` exists: a model that needs the answer asks
-for it with a second call instead of holding its turn open.  ``timeout``
-therefore means "never let the work run longer than this" — it bounds the
-detached task, not this call.  The value is normalised here, in the tool,
-before it reaches the registry (see :func:`_resolve_timeout` and
-:data:`MAX_TIMEOUT_MS`): a ceiling of ``inf`` — what ``1e400`` parses to —
-would be a promise never to interrupt, which is the exact hang the ceiling
-exists to prevent, so a non-finite value is refused outright and a merely
-absurd finite one is clamped to one hour.
-
-**The registry is the allowlist.**  ``parsed.tool_name`` comes from
-model-authored text and is resolved with exactly one operation:
-``ctx.tool_manager.get_spec(name)`` — a dict lookup.  ``parse_call``
-happily yields ``tool_name == "__import__"`` for ``__import__("os")``; that
-is inert because ``__import__`` is not a registered tool and nothing in this
-module ever resolves a name any other way — no ``getattr``, no ``eval``, no
-``globals()``.  A second, name-based allowlist here would create a second
-source of truth that could drift from the registry, so there is none: a name
-is dispatchable exactly when the registry has it.  The one deliberate
-exception is :data:`_BACKGROUND_MANAGEMENT_TOOLS`, a lifecycle rule rather
-than a security one: ``Background`` and ``BackgroundResult`` are refused as
-detach targets before the registry is consulted, because a background task
-whose job is to launch another background task is the unbounded nesting the
-one-layer rule exists to prevent.
-
-**Every failure is prose, and nothing is dispatched when validation
-fails.**  A malformed call, an unknown tool, a missing argument, a bad
-timeout, a missing tool manager — all are returned as ``"Error: ..."``
-lines naming what went wrong, before
-:meth:`~mitocode.core.tool.builtin.background.BackgroundRegistry.launch` is
-ever reached, so a refused call has no side effects at all.  Anticipated
-failures are returned rather than raised on purpose: the boundary renders
-every escaped exception as ``"Error: <TypeName>: <message>"``, and a Python
-class name is not a sentence the model can act on.  The boundary keeps that
-format for the genuinely unexpected, which is what it is there for.
-
-The result of the detached call is coerced with ``str()`` inside the factory
-handed to the registry: the registry stores a string, and
-:class:`~mitocode.core.agent.agent_runtime.AgentRuntime` renders tool output
-with ``str(result)``, so the coercion happens where the value is born rather
-than wherever it is read later.  A result is collectable exactly once — the
-registry drops the text after the first redeem, and :func:`background_result`
-renders "already collected" differently from "unknown handle", because the
-two call for different responses from the model: the first means the work ran
-and the text is gone, the second means the handle is wrong and the call must
-be made again.
+``Background`` detaches a tool call without blocking and returns a handle;
+``BackgroundResult`` redeems that handle once and renders its outcome.
 """
 
 from __future__ import annotations
@@ -142,26 +82,15 @@ _HANDLE_PATTERN = re.compile(rf"{re.escape(HANDLE_PREFIX)}\d+")
 
 
 async def _collect(registry: BackgroundRegistry, handle: str) -> BackgroundTask:
-    """Redeem *handle*, falling back to the handle embedded in reply text.
-
-    A model frequently hands ``BackgroundResult`` back the whole sentence
-    ``Background`` replied with rather than the bare ``bg_<n>`` token: both
-    reach the tool as one string, and the transcript gives the model no way
-    to tell them apart.  When the raw argument misses, the first
-    ``bg_<n>`` token in it is retried — it is the handle that reply was
-    about.  The fallback only changes the *key* of the registry's dict
-    lookup, which stays exact; nothing is dispatched and no other behaviour
-    moves.
+    """Redeem *handle*, falling back to the first ``bg_<n>`` token in it.
 
     Args:
         registry: The registry to redeem from.
-        handle: The raw model-supplied argument, possibly a full reply
-            sentence rather than a bare handle.
+        handle: Raw argument, possibly a full reply sentence.
 
     Returns:
-        The record for the raw argument when it resolves, otherwise the
-        record for the first embedded handle when there is one, otherwise
-        the raw argument's unknown-handle record.
+        The record for the raw argument, else for the first embedded handle,
+        else the unknown-handle record.
     """
     record = await registry.collect(handle)
     if not (record.state is TaskState.RUNNING and record.result == UNKNOWN_HANDLE):
@@ -201,44 +130,22 @@ def _clip(text: Any) -> str:
 
 
 def _resolve_timeout(timeout: Any) -> Tuple[int, Optional[str]]:
-    """Normalise the model-supplied ceiling before it reaches the registry.
+    """Validate and normalise a model-supplied timeout ceiling.
 
-    **The rule, and where the bound lives.**  The bound is
-    :data:`MAX_TIMEOUT_MS` — one hour — and it lives in this module because
-    this is the first place a model-supplied number is believed: the
-    registry's fallback catches only a *falsy* timeout, and by the time a
-    value reaches ``launch`` unbounded the chance to bound it is gone.
-    Concretely:
-
-    * ``None`` becomes :data:`~mitocode.core.tool.builtin.background.DEFAULT_TIMEOUT_MS`
-      (five minutes), the same default the registry applies to a falsy
-      timeout.
-    * A non-number, or a boolean — ``True`` is an ``int`` in Python, and a
-      one-millisecond ceiling is never what a model sending ``true`` meant —
-      is refused.
-    * A non-finite float is refused outright.  ``1e400`` parses to ``inf``,
-      and an infinite ceiling is a promise never to interrupt: the exact hang
-      the ceiling exists to prevent.
-    * A finite value at or below zero becomes the default, matching the
-      registry's documented treatment of a non-positive timeout.
-    * A finite value above :data:`MAX_TIMEOUT_MS` is *clamped* to it, with a
-      note in the launch reply saying so, because the request is still
-      meaningful — only its magnitude is not.
+    ``None`` and non-positive values use
+    :data:`~mitocode.core.tool.builtin.background.DEFAULT_TIMEOUT_MS`;
+    finite values above :data:`MAX_TIMEOUT_MS` are clamped.
 
     Args:
-        timeout: The ceiling as the model stated it, in milliseconds.
-            Typically an ``int``; eventually anything.
+        timeout: Requested ceiling in milliseconds.
 
     Returns:
-        ``(timeout_ms, note)``: the effective ceiling in milliseconds, and a
-        prose sentence to append to the launch reply when the requested value
-        had to be clamped (``None`` otherwise).
+        ``(timeout_ms, note)`` where *note* is a prose sentence when clamped,
+        else ``None``.
 
     Raises:
-        MitoCodeBuiltinToolError: When the value is not a usable number at
-            all — a non-number, a boolean, or a non-finite float.  The
-            caller converts this into ``"Error: ..."`` prose rather than
-            letting it escape.
+        MitoCodeBuiltinToolError: For a non-number, boolean, or non-finite
+            float.
     """
     if timeout is None:
         return DEFAULT_TIMEOUT_MS, None
@@ -283,37 +190,19 @@ def _resolve_timeout(timeout: Any) -> Tuple[int, Optional[str]]:
 
 @tool_boundary
 async def background(call: str, timeout: int) -> str:
-    """Detach ``ToolName("arg")`` as a background task; return its handle.
+    """Detach ``ToolName("arg")`` as a background task and return its handle.
 
-    This is the ``Background`` tool.  It **never blocks**: there is no wait
-    anywhere in the body.  ``timeout`` is the ceiling the detached call is
-    held to — the registry stops the work when it fires — and not a wait
-    this tool performs, which is the whole reason :func:`background_result`
-    exists.
-
-    The call text is parsed by
-    :func:`~mitocode.core.tool.builtin.call_dsl.parse_call`, resolved against
-    the tool registry with one exact lookup, and bound by
-    :func:`~mitocode.core.tool.builtin.call_dsl.bind_arguments` before
-    anything is dispatched, so a refused call has no side effects at all.
-    Detaching :func:`background` or :func:`background_result` themselves is
-    refused: the management tools run only in the foreground, which keeps
-    backgrounding to exactly one layer.
+    Never blocks; ``timeout`` bounds the detached task. The call is validated
+    and bound against the tool registry before dispatch. Detaching
+    ``Background`` or ``BackgroundResult`` is refused.
 
     Args:
-        call: One tool call in the mini-DSL, e.g. ``Bash("ls -la")``.  The
-            name must match a registered tool exactly.
-        timeout: Ceiling for the detached call, in milliseconds.  Normalised
-            by :func:`_resolve_timeout` before it reaches the registry.
+        call: One tool call in the mini-DSL, e.g. ``Bash("ls -la")``.
+        timeout: Ceiling for the detached call, in milliseconds.
 
     Returns:
-        A line starting with the fresh ``bg_<n>`` handle, naming the detached
-        tool and the effective ceiling.  When the call has no owning agent
-        turn, the reply says automatic notification is unavailable and points
-        at :func:`background_result`.  Every failure — a missing tool
-        manager, a malformed call, an unknown tool, a missing argument, a
-        refused timeout — is an ``"Error: ..."`` string naming what went
-        wrong, and dispatches nothing.
+        A reply starting with the fresh ``bg_<n>`` handle and the effective
+        ceiling, or an ``"Error: ..."`` string with nothing dispatched.
     """
     caller_id, ctx = current_agent_context()
     manager = ctx.tool_manager
@@ -423,27 +312,17 @@ async def background(call: str, timeout: int) -> str:
 
 @tool_boundary
 async def background_result(handle: str) -> str:
-    """Redeem one background handle and render what is known about it.
+    """Redeem one background handle and render its state or result.
 
-    This is the ``BackgroundResult`` tool.  Like ``Background`` it does not
-    wait: a task still in flight is reported as running and the model asks
-    again, because waiting here would reintroduce the blocking the registry
-    exists to remove, on the one path a model uses to check on its work.
+    Does not wait; a running task is reported as running.
 
     Args:
-        handle: The ``bg_<n>`` string :func:`background` returned — or the
-            whole sentence that carried it, which :func:`_collect` resolves
-            to the same handle by exact lookup when the raw text misses.
+        handle: The ``bg_<n>`` handle, or a reply sentence containing it.
 
     Returns:
-        One distinct rendering per lifecycle state: running; done, with the
-        output; failed, with the registry's rendered error; timed out;
-        cancelled; already collected — the handle was spent; and unknown —
-        the handle was never issued.  "Spent" and "never existed" are
-        deliberately different answers, because they call for different
-        responses from the model: the first means the work ran and the text
-        is gone, the second means the handle is wrong and the call must be
-        re-issued.
+        A rendering for each lifecycle state: running, done with output,
+        failed with error, timed out, cancelled, already collected, or
+        unknown handle.
     """
     ctx = current()
     record = await _collect(ctx.background, handle)

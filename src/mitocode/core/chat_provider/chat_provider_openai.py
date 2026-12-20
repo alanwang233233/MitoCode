@@ -27,20 +27,11 @@ def normalize_reasoning_effort(raw: object) -> Optional[str]:
 
 
 class ChatProviderOpenAI(_SampleChatProvider):
-    """Provider subclass backed by the OpenAI Chat Completions API.
-
-    Conforms to the current ``_SampleChatProvider`` contract: schema-driven
-    settings validation performed by the base class, asynchronous client
-    initialization with dynamic model-list discovery from the OpenAI API
-    via :meth:`init`, and a :meth:`chat` that either streams chunks through
-    an ``AsyncGenerator`` or returns the full completion as a dict in
-    OpenAI Chat Completions format, depending on the ``stream`` flag.
+    """Chat provider backed by the OpenAI Chat Completions API.
 
     Attributes:
-        reasoning_effort: Lowercase ``reasoning_effort`` tier sent with every
-            chat request, or ``None`` to omit the parameter entirely. Seeded
-            from ``settings["reasoning_effort"]`` by :meth:`init`; the CLI
-            mutates it at runtime (``/effort``).
+        reasoning_effort: Lowercase reasoning effort tier sent with requests,
+            or `None` to omit it. Seeded by `init` and mutable at runtime.
     """
 
     reasoning_effort: Optional[str] = None
@@ -143,25 +134,22 @@ class ChatProviderOpenAI(_SampleChatProvider):
         messages: Optional[List[Dict]] = None,
         stream: bool = True,
     ) -> AsyncGenerator | Dict:
-        """Send a chat request to OpenAI and return the completion result.
-
-        Merges *messages* with the provider defaults, falls back to
-        ``default_tools`` when *tools* is omitted, and issues a Chat
-        Completions request. Raises ``MitoCodeChatProviderModelError`` if
-        *model* is unknown.
+        """Send a chat completion request.
 
         Args:
-            model: Model name to use; falls back to ``default_model`` if empty.
-            tools: Tool definitions in OpenAI Chat Completions API format.
-            messages: Full conversation history in OpenAI Chat Completions
-                API format.
-            stream: Whether to return a streaming response (True) or a single
-                completion (False).
+            model: Model name; defaults to `default_model` when empty.
+            tools: OpenAI tool definitions; defaults to `default_tools` when
+                `None`.
+            messages: Full conversation history in OpenAI format.
+            stream: Return an async chunk stream when true, otherwise a full
+                completion dict.
 
         Returns:
-            When *stream* is true, an ``AsyncGenerator`` yielding chunks in
-            OpenAI streaming format; otherwise the full completion response
-            as a dict in OpenAI Chat Completions format.
+            An `AsyncGenerator` of OpenAI chunks when `stream` is true, or the
+            full completion as a dict.
+
+        Raises:
+            MitoCodeChatProviderModelError: If the model is unknown.
         """
         current_model = model or self.default_model
         if current_model not in self.model_list:

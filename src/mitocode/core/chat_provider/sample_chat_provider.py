@@ -44,18 +44,21 @@ class _SampleChatProvider(ABC):
         stream: bool = True,
         settings: Optional[Dict[str, Any]] = None,
     ):
-        """Initialize the provider with model, default messages, and settings.
+        """Initialize the provider with model defaults and settings.
 
         Args:
-            default_model: Name of the default model; must not be empty.
-            default_messages: Initial conversation messages in OpenAI Chat
-                Completions format. Defaults to a single system message.
-            settings: Provider-specific configuration dict validated against
-                the schema returned by ``get_settings_schema``.
+            default_model: Default model name; must not be empty.
+            default_model_list: Optional list of available model names.
+            default_messages: Initial OpenAI-format messages; defaults to one
+                system message.
+            default_tools: Optional default tool definitions.
+            stream: Whether responses stream by default.
+            settings: Provider-specific settings validated against
+                `get_settings_schema`.
 
         Raises:
-            MitoCodeChatProviderConfigError: If the model name is empty or the
-                settings fail schema validation.
+            MitoCodeChatProviderConfigError: If `default_model` is empty or the
+                settings fail validation.
             MitoCodeChatProviderModelError: If the default model is not listed
                 among available models.
         """

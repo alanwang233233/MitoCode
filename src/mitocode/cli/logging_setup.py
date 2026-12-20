@@ -1,15 +1,9 @@
-"""Loguru takeover for the MitoCode CLI.
+"""Loguru configuration for the MitoCode CLI.
 
-The library's default handler writes to ``sys.stderr``, which would corrupt the
-inline REPL as soon as any dependency emits a warning. :func:`configure_logging`
-therefore removes every existing sink and installs a single file sink.
-
-The log directory is private to the user (``0o700``) because debug lines may
-contain file paths and provider errors; the file itself is appended to and
-rotated by size so a long session cannot fill the disk. Tracebacks are written
-with ``diagnose=False`` so loguru never renders the local variable values of
-traceback frames into the file: those frames can hold raw credentials such as
-the provider API key.
+`configure_logging` removes all existing sinks and installs a single rotated
+file sink in a private (`0o700`) log directory so library output cannot reach
+the terminal. Tracebacks are logged without local variable values to keep
+credentials out of the log.
 """
 
 from __future__ import annotations

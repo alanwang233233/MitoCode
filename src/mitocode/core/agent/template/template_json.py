@@ -1,31 +1,4 @@
-"""Parsing and validation of ``template.json`` files.
-
-A template file is a JSON object carrying the template's identity and an
-optional ``session_autoload`` list of message blocks.  The blocks are replayed
-into a new session before the agent's first turn, so this module is the boundary
-between a hand-written file and a provider request: everything it accepts must
-be a history the provider will accept back.
-
-Two rules carry most of the weight.
-
-**The pairing is positional, but only when it is unambiguous.**  Hand-written
-templates routinely omit a ``tool_call``'s ``id`` while its ``tool_result``
-still names one from some earlier run.  A call with no id is therefore given
-``call_<position>``, and a result whose id matches no open call is bound to the
-single open one.  Two open calls and an unknown id is refused rather than
-guessed: inventing a transcript produces a request that fails remotely, with an
-error the author cannot act on.
-
-**A broken block rejects the whole template.**  Skills are forgiving per entry
-because each one is independent; the blocks of a template are not.  Half a
-history is worse than none — a result whose call was dropped, or a user turn
-stranded between a call and its answer, is a request the provider rejects on
-the first turn, long after the file looked fine.
-
-Error messages name the offending field, the block number and the rule broken,
-but never quote the file's content: a value can be arbitrarily long, and field
-plus rule is what an author needs to fix it.
-"""
+"""Parse and validate `template.json` files into template documents."""
 
 import json
 import re
@@ -64,26 +37,21 @@ _KINDS = ("text", "tool_call", "tool_result")
 def parse_template_json(
     text: str, expected_name: Optional[str] = None
 ) -> TemplateDocument:
-    """Parse and fully validate one ``template.json`` file's contents.
+    """Parse and validate the contents of one `template.json` file.
 
-    Unknown top-level keys are ignored for forward compatibility; a document is
-    otherwise all-or-nothing, with the first problem raised.
+    Unknown top-level keys are ignored. The whole document is validated and
+    the first error is raised.
 
     Args:
-        text: Full contents of a ``template.json`` file.
-        expected_name: When given, the ``name`` field must equal it (the
-            template's directory name); a mismatch is an error.
+        text: Full `template.json` contents.
+        expected_name: If given, the `name` field must match it.
 
     Returns:
-        The validated document, with every block normalised: a ``tool_call``
-        always carries ``id``, ``arguments_string`` and ``parameter``; a
-        ``tool_result`` always carries the ``tool_call_id`` it answers.
+        A validated `TemplateDocument` with normalised blocks.
 
     Raises:
-        MitoCodeTemplateDefinitionError: If *text* is not a string, is not
-            valid JSON, is not a JSON object, lacks a valid ``name`` or
-            ``description``, or carries a ``session_autoload`` list that is not
-            a self-consistent message history.
+        MitoCodeTemplateDefinitionError: If `text` is not a valid template
+            document or its `session_autoload` list is inconsistent.
     """
     if not isinstance(text, str):
         raise MitoCodeTemplateDefinitionError(
@@ -479,25 +447,24 @@ def _result_block(
     blocks: List[Dict[str, Any]],
     open_calls: List[int],
 ) -> Dict[str, Any]:
-    """Validate one ``tool_result`` block and bind it to the call it answers.
+    """Validate one `tool_result` block and bind it to its open call.
 
-    The binding is by id when the id names an open call, and by position when
-    exactly one call is open — the hand-written-template case, where the id was
-    copied from an earlier run or left out entirely.
+    Binds by id when it names an open call, or to the sole open call
+    otherwise.
 
     Args:
-        block: The raw block.
-        position: 1-based position, used in error messages.
-        blocks: Blocks normalised so far, read for the open calls' ids.
-        open_calls: Indices into *blocks* of calls still awaiting a result.
-            The bound call is removed from it.
+        block: Raw block mapping.
+        position: 1-based block position for error messages.
+        blocks: Blocks normalised so far.
+        open_calls: Indices of calls awaiting a result; the matched index is
+            removed.
 
     Returns:
-        The normalised block, carrying the id of the call it answers.
+        The normalised block carrying the answered call's id.
 
     Raises:
-        MitoCodeTemplateDefinitionError: The content or success flag is
-            ill-typed, or no unambiguous open call can be bound.
+        MitoCodeTemplateDefinitionError: If `content` or `success` is
+            ill-typed, or no unambiguous open call matches.
     """
     content = block.get("content")
     if not isinstance(content, str):

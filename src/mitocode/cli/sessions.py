@@ -1,13 +1,7 @@
-"""Session persistence for the CLI: ids, records, disk store and selection.
+"""Session persistence for the CLI: ids, records, disk storage, and selection.
 
-This module owns the whole on-disk session protocol for the interactive CLI:
-generating session ids, serializing :class:`AgentSession` message blocks into
-JSON records, writing them atomically under
-``<workspace>/.mitocode/sessions`` and listing/loading/validating them again.
-The serialization protocol deliberately lives here instead of inside the core
-session classes, so ``mitocode.core`` stays free of CLI, JSON and terminal
-concerns (import direction: this module may import private block classes from
-``core.agent.agent_session``; the core never imports this module).
+Handles session ids, tree serialization and validation, atomic JSON storage
+under `<workspace>/.mitocode/sessions`, and saved-session selection.
 """
 
 import asyncio
@@ -190,23 +184,15 @@ def _redact_value(value: Any, secrets: Sequence[str]) -> Any:
 def block_to_dict(block: Any, secrets: Sequence[str] = ()) -> Optional[dict]:
     """Serialize one history block into its JSON record form.
 
-    A tool result carries the ``success`` flag the runtime decided on.  It
-    is written out as it is: the outcome cannot be recovered from the
-    content, because a failure does not have to start with ``error:`` and a
-    successful tool may well print that word.
-
-    Every string in the record is scrubbed of the literal secrets the
-    caller knows about.  A tool that read the credential file would
-    otherwise put the API key into the record, which is read back and
-    echoed at startup.
+    Scrubs every string of the literal *secrets* and preserves the block's
+    `success` flag.
 
     Args:
-        block: One entry from ``AgentSession.messages``.
-        secrets: Literal secret values to replace before writing.
+        block: One entry from `AgentSession.messages`.
+        secrets: Literal secret values to replace with `***`.
 
     Returns:
-        The record dict, or ``None`` for a block type this schema does not
-        know (the caller skips it rather than failing the save).
+        The record dict, or `None` for an unknown block type.
     """
     if isinstance(block, _PlainTextMessageBlock):
         return {
@@ -335,12 +321,8 @@ def serialize_tree(
 ) -> dict:
     """Serialize the whole session tree into one record dict.
 
-    Walks the orchestrator's tree snapshot, serializes every live session's
-    message blocks, and assembles the schema document.
-
     Args:
-        orchestrator: Registry providing ``get_tree_snapshot`` and
-            ``get_session``.
+        orchestrator: Registry providing `get_tree_snapshot` and `get_session`.
         main_agent_id: Id of the interactive main session.
         session_id: Disk id this record is stored under.
         title: Current session title.
@@ -351,7 +333,7 @@ def serialize_tree(
         secrets: Literal secret values scrubbed from every string written.
 
     Returns:
-        The complete schema record, ready for ``SessionStore.save``.
+        The complete schema record, ready for `SessionStore.save`.
     """
     agents: List[dict] = []
     for node in orchestrator.get_tree_snapshot():
@@ -446,12 +428,11 @@ class SessionStore:
     """
 
     def __init__(self, workspace: Any) -> None:
-        """Store the sessions directory inside *workspace*'s config dir.
+        """Initialise the store for *workspace*'s sessions directory.
 
         Args:
-            workspace: Workspace root; the directory is
-                ``<root>/.mitocode/sessions`` and is created lazily on the
-                first write.
+            workspace: Workspace root; `<root>/.mitocode/sessions` is created
+                lazily on the first write.
         """
         self._sessions_dir = Path(workspace) / ".mitocode" / "sessions"
 
@@ -541,20 +522,13 @@ class SessionStore:
     def list_sessions(self) -> Tuple[List[SessionSummary], int]:
         """List valid session summaries newest-first and count bad files.
 
-        ``.tmp-*`` files, hidden files and anything without a ``.json``
-        suffix are ignored without counting; every ``.json`` file that
-        cannot be read, parsed or validated is skipped and counted, with
-        only the file name and reason logged (never its content).
-
-        A directory that cannot be enumerated at all is a different thing
-        from an empty one: it means the sessions are there but unreadable,
-        so the caller is told instead of being handed a silent "no saved
-        sessions".
+        Ignores hidden and non-`.json` files without counting them; skips and
+        counts unreadable or invalid `.json` files. Logs only file names and
+        reasons, never file contents.
 
         Returns:
-            A ``(summaries, skipped)`` pair. *summaries* is sorted by
-            ``updated_at`` descending; *skipped* is the number of ignored
-            ``.json`` files.
+            A `(summaries, skipped)` pair; *summaries* is sorted by `updated_at`
+            descending and *skipped* counts ignored `.json` files.
 
         Raises:
             SessionLoadError: When the sessions directory cannot be listed.
@@ -600,25 +574,18 @@ class SessionStore:
 
 
 def validate_record(record: object) -> Optional[str]:
-    """Return why *record* is not a valid session document, or ``None``.
+    """Return why *record* is not a valid session document, or `None`.
 
-    The checks mirror the schema contract: top-level object, current
-    schema version, a safe session id, string metadata fields, a non-empty
-    ``agents`` list whose entries carry an integer ``agent_id`` and a list
-    ``messages`` field, a ``main_agent_id`` present among the agents, and
-    closed ``parent_id`` references.
-
-    The duplicate-id and parent-cycle checks mirror
-    :meth:`~mitocode.core.agent.agent_orchestrator.AgentOrchestrator.restore_tree`
-    exactly, so a record that lists and loads is a record that restores: the
-    two layers cannot disagree about what a usable tree is.
+    Checks schema version, session id safety, metadata types, non-empty
+    `agents`, unique integer agent ids, `main_agent_id` membership, and valid
+    acyclic `parent_id` references.
 
     Args:
         record: Parsed JSON value of a candidate session file.
 
     Returns:
-        ``None`` when the record is valid, otherwise a short reason string
-        safe to log (it never contains record content).
+        `None` when valid, otherwise a short log-safe reason string containing
+        no record content.
     """
     if not isinstance(record, Mapping):
         return "record is not a JSON object"
@@ -725,25 +692,21 @@ async def select_session(
 ) -> str:
     """Print the saved-session table and return the user's choice.
 
-    With nothing to choose from the answer is ``"new"`` and with exactly
-    one session that session is returned without any output; only two or
-    more summaries get the interactive table. Every cell is wrapped in
-    ``Text`` so session content can never be parsed as Rich markup.
+    Returns `"new"` when there are no summaries, and the single session id when
+    one session exists and `allow_new` is false; otherwise shows the table.
+    Session content is rendered as plain `Text`, never Rich markup.
 
     Args:
-        ui: Terminal surface used to print the table (``ui.console.print``)
-            and read a line (``await ui.ask``).
+        ui: Surface with `console.print` and `await ask`.
         summaries: Valid summaries, already sorted newest-first.
-        allow_new: Whether the trailing ``n`` / new-session choice is
-            offered.
+        allow_new: Whether to offer the new-session choice.
 
     Returns:
-        ``"new"`` when there is nothing to choose from or the user picks
-        the new-session row; otherwise the chosen session id.
+        `"new"` or the chosen session id.
 
     Raises:
-        EOFError: The input stream closed; startup aborts.
-        KeyboardInterrupt: The user interrupted; startup aborts.
+        EOFError: The input stream closed.
+        KeyboardInterrupt: The user interrupted.
     """
     if not summaries:
         return "new"
@@ -867,23 +830,21 @@ class SessionManager:
         clock: Any = None,
         redact_secrets: Sequence[str] = (),
     ) -> None:
-        """Wire the manager to its collaborators.
+        """Initialise the manager with its collaborators.
 
         Args:
             store: Disk store for session records.
             orchestrator: Session registry to serialize and restore.
             ui: Surface used for warnings and notes.
-            state: CLI state providing ``main_id`` and the counters and
-                tree snapshot a switch resets.
-            provider: Provider used for background title generation; its
-                ``default_model`` is recorded into saved records.
+            state: CLI state providing `main_id`, counters, and tree snapshot
+                on switch.
+            provider: Provider for background title generation; its
+                `default_model` is recorded in saved records.
             workspace: Absolute workspace path written into records.
-            clock: ``datetime``-like factory for timestamps; tests inject a
-                frozen clock, production uses ``datetime.now``.
-            redact_secrets: Literal secret values scrubbed from every string
-                written to a record.  A tool that read the credential file
-                would otherwise put the API key into the record, which is
-                read back and echoed at startup.
+            clock: Zero-argument callable returning a `datetime`; defaults to
+                `datetime.now` in UTC.
+            redact_secrets: Literal secret values scrubbed from every written
+                string.
         """
         self._store = store
         self._orchestrator = orchestrator
@@ -1326,12 +1287,11 @@ class SessionAutosaver:
     def __init__(
         self, manager: SessionManager, interval: float = AUTOSAVE_INTERVAL
     ) -> None:
-        """Bind the autosaver to a manager.
+        """Initialise the autosaver for *manager*.
 
         Args:
-            manager: Manager whose :meth:`~SessionManager.save_current` is
-                called once per tick.
-            interval: Seconds between saves; tests inject a small value.
+            manager: Manager whose `save_current()` is called once per tick.
+            interval: Seconds between saves.
         """
         self._manager = manager
         self._interval = interval

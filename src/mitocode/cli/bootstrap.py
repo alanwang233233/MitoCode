@@ -1,19 +1,8 @@
 """Startup helpers for the MitoCode command line interface.
 
-The first half of this module holds the startup logic that has no dependency on
-the terminal UI: resolving the workspace and reading the MCP server
-configuration.  Both are pure functions over ``pathlib``/JSON input, so they can
-be exercised without a console, a provider or a live MCP connection.  The second
-half, :func:`bootstrap`, assembles the runtime in the one order the design
-permits, from the workspace down to the first agent session.
-
-Two rules shape every error raised here:
-
-* a message may name a file or directory, but never a configuration value
-  (credentials, headers, environment entries, workspace contents);
-* the caller decides whether an error is fatal.  A malformed *default* MCP file
-  only disables MCP, while a malformed *explicit* one is the user's own
-  pointer and therefore a startup failure.
+This module resolves workspaces, loads MCP configuration, builds the system
+prompt, and assembles the runtime components for one CLI session. Error
+messages may name files but never configuration values or credentials.
 """
 
 from __future__ import annotations
@@ -186,21 +175,13 @@ _MAX_PROMPT_REASON = 300
 def _sanitize_prompt_value(value: Any, limit: int) -> str:
     """Make one untrusted value safe to render into a prompt section.
 
-    Server names come from ``mcp.json`` -- repository content -- and tool
-    names and failure text come from the server itself, so none of them may
-    carry control characters, newlines that forge list items, or unbounded
-    length.  The name is only ever an identifier and the error only ever a
-    diagnostic: both are flattened to one line and cut at a fixed ceiling,
-    with the cut stated rather than silent.
-
     Args:
-        value: The untrusted value.  Anything is accepted; non-strings are
-            rendered with ``str()`` first.
+        value: The untrusted value; non-strings are rendered with `str()`.
         limit: The character ceiling for the returned text.
 
     Returns:
-        The flattened, control-character-free value within *limit*, or
-        ``(empty)`` when nothing usable remains.
+        The flattened, control-character-free value within `limit`, cut with a
+        stated suffix when needed, or `(empty)` when nothing usable remains.
     """
     text = _PROMPT_CONTROL_CHARS.sub(" ", str(value))
     text = " ".join(text.split())
@@ -305,18 +286,16 @@ def ensure_workspace(
 ) -> bool:
     """Create the workspace configuration when it is missing.
 
-    Called before logging is configured, so that a declined prompt leaves
-    nothing on disk. An existing ``config.json`` is left untouched; a missing
-    one is created only after *confirm* agrees, so a read-only checkout can
-    still decline cleanly.
+    An existing `config.json` is left untouched; a missing one is created only
+    after `confirm` agrees.
 
     Args:
         workspace_path: Workspace root the CLI was pointed at.
         confirm: Receives the workspace root and returns whether to create it.
 
     Returns:
-        ``True`` when a usable workspace configuration exists after the call
-        (already there or just created), ``False`` when the user declined.
+        `True` when a usable workspace configuration exists after the call,
+        `False` when the user declined.
 
     Raises:
         MitoCodeCliConfigError: The workspace directory does not exist or the
@@ -494,24 +473,22 @@ def load_mcp_servers(
 ) -> Optional[List[McpServerConfig]]:
     """Read the MCP server configuration for one CLI run.
 
-    ``--no-mcp`` skips reading entirely. Otherwise an explicit ``--mcp-config``
-    path wins over the default ``<workspace>/.mitocode/mcp.json``. A missing
-    default file means "no MCP servers" and returns ``None``; a missing explicit
-    file is the user's own pointer and raises.
+    `--no-mcp` skips reading. An explicit `--mcp-config` path takes precedence
+    over the default `<workspace>/.mitocode/mcp.json`.
 
     Args:
         args: Parsed command line arguments.
         workspace: Resolved workspace, used to locate the default file.
 
     Returns:
-        The validated server configurations in document order, or ``None`` when
+        The validated server configurations in document order, or `None` when
         MCP is disabled or no default file exists.
 
     Raises:
         MitoCodeMcpConfigError: The explicit file is missing or unreadable, or
-            either file is not valid JSON or not a valid ``mcpServers`` document.
-            The message names the file and whether it is the explicit or default
-            one, but never a header, environment or credential value.
+            either file is not valid JSON or not a valid `mcpServers` document.
+            The message names the file and whether it is explicit or default,
+            but never a header, environment or credential value.
     """
     if args.no_mcp:
         return None
@@ -552,29 +529,28 @@ def load_mcp_servers(
 
 @dataclass(frozen=True)
 class Bootstrapped:  # pylint: disable=too-many-instance-attributes
-    """Everything a started CLI run needs, assembled in the design's order.
+    """Everything a started CLI run needs.
 
     Attributes:
         args: The parsed command line arguments the run started with.
         resolution: Workspace resolution and any automatic version migration.
-        provider_config: Validated provider settings, secret value excluded from
-            ``repr``.
+        provider_config: Validated provider settings; the secret is excluded
+            from `repr`.
         tool_manager: Registry holding the built-in and MCP tools.
         tool_context: World the built-in tools read, with the orchestrator
             attached.
         provider: The initialized chat provider.
         orchestrator: Session registry and event router.
-        main_session: The interactive ``Main`` session.
-        mcp_manager: Live MCP manager, or ``None`` when MCP is disabled or could
+        main_session: The interactive `Main` session.
+        mcp_manager: Live MCP manager, or `None` when MCP is disabled or could
             not be configured.
-        mcp_error: Message describing why MCP is off, or ``""``.
-        skills_manager: Skills manager over the workspace root, with its
-            startup discovery already run.  Always present; its catalogue may
-            be empty.
-        restore_succeeded: Whether a *restore* document was applied to the
-            orchestrator; ``False`` when no record was passed or the restore
-            fell back to a fresh session.
-        restore_error: Exception text of a failed restore, or ``""``.
+        mcp_error: Message describing why MCP is off, or `""`.
+        skills_manager: Skills manager over the workspace root, with startup
+            discovery already run.
+        restore_succeeded: Whether a restore document was applied to the
+            orchestrator; `False` when no record was passed or the restore fell
+            back to a fresh session.
+        restore_error: Exception text of a failed restore, or `""`.
     """
 
     args: CliArgs
@@ -619,50 +595,28 @@ def build_system_prompt(
 ) -> str:
     """Render the default system prompt for one workspace.
 
-    The persona is not written here: it is the system block of the packaged
-    ``general`` template, passed in as *persona*.  It is a parameter rather than
-    a lookup over *templates* on purpose — the catalogue's ``general`` may be a
-    workspace copy, and a repository's content must not become the root agent's
-    instructions just because it was opened.  Whichever copy supplies the
-    persona, the caller decides by source (see :func:`_persona_template`).
-
     Args:
-        workspace: Workspace root. It is resolved first so the model always
-            receives an absolute path, whatever the user typed.
-        skills: The discovered skill catalogue.  Empty — the default — leaves
-            the prompt without a skills section; a non-empty catalogue fills a
-            persona ``{skills}`` slot in place, or is appended when the persona
-            declares none.
-        templates: The discovered template catalogue, listed for the model so it
-            knows which names the ``Agent`` tool accepts.
-        persona: The template whose first block is the default persona, or
-            ``None`` when none was usable.  ``None`` or a blank persona degrades
-            to :data:`MINIMAL_PROMPT` with a warning rather than failing
-            startup.
-        user_involved: Explicit ultrateam User-Involved level rendered into
-            the prompt.  ``None`` keeps a valid level already present in the
-            persona and otherwise defaults to :data:`DEFAULT_USER_INVOLVED`.
-            The ``/involved`` command keeps the live prompt's line in sync.
-        tools: Every registered tool name, listed so the model calls only
-            names that exist.  Empty — the default — adds no section.
-        mcp_status: One server snapshot per configured server -- an
-            :class:`~mitocode.core.mcp.mcp_manager.McpServerStatus`, or a
-            plain dict with the same fields (both render identically) --
-            listed with its state and its failure reason.  ``None`` — the
-            default — adds no section, which is how "not configured" stays
-            distinguishable from "configured but broken".
-        mcp_unavailable: Why MCP could not be started at all, rendered as its
-            own statement.  Empty — the default — adds nothing.
+        workspace: Workspace root; resolved to an absolute path.
+        skills: Discovered skill catalogue. Empty leaves the prompt without a
+            skills section; a non-empty catalogue fills a persona `{skills}`
+            slot in place or is appended when the persona declares none.
+        templates: Discovered template catalogue listed for the model.
+        persona: Template whose first block is the default persona, or `None`
+            to use `MINIMAL_PROMPT`.
+        user_involved: Explicit User-Involved level. `None` keeps a valid level
+            already present in the persona and otherwise defaults to
+            `DEFAULT_USER_INVOLVED`.
+        tools: Registered tool names; empty adds no section.
+        mcp_status: Mapping of server names to `McpServerStatus` objects or
+            dicts with the same fields. `None` adds no section.
+        mcp_unavailable: Why MCP could not be started at all; empty adds
+            nothing.
 
     Returns:
-        The persona (its ``{workspace}`` and ``{skills}`` placeholders filled
-        in one pass so inserted values are never re-scanned, and its
-        ``User-Involved`` line set to *user_involved*) followed by the
-        registered-tools, MCP-servers and agent-template sections, each
-        present only when its input is non-empty.  A persona ``{skills}`` slot
-        is filled in place instead of appending
-        :data:`SKILLS_PROMPT_SECTION`.  ``{id}`` is left for per-session
-        substitution, which protects the inserted workspace path.
+        The persona with `{workspace}` and `{skills}` filled in one pass and
+        its `User-Involved` line set, followed by the tools, MCP and template
+        sections when their inputs are non-empty. `{id}` is left for
+        per-session substitution.
     """
     resolved = Path(workspace).resolve()
     raw_persona = _default_persona(persona)
@@ -796,17 +750,13 @@ def _persona_template(
 ) -> Optional[AgentTemplate]:
     """Return the template that supplies the default persona, if any.
 
-    Only a template the user's own machine provides may become the root agent's
-    instructions.  The packaged copy is the default; the global copy is the
-    user's own override.  A workspace copy is repository content — opening a
-    repository must not rewrite the rules the agent runs under — so it is
-    ignored here even when it shadows the packaged one in the catalogue.
-
     Args:
-        manager: A manager whose :meth:`discover` has run.
+        manager: A manager whose `discover` has run.
 
     Returns:
-        The ``general`` template from the builtin or global root, or ``None``.
+        The `general` template from the builtin or global root, or `None`. A
+        workspace copy is ignored so repository content cannot set the root
+        agent's instructions.
     """
     return manager.find(GENERAL_TEMPLATE_NAME, sources=("builtin", "global"))
 
@@ -944,30 +894,17 @@ async def bootstrap(
 ) -> Bootstrapped:
     """Assemble a CLI run from arguments to an interactive main session.
 
-    The order is a constraint, not a preference: the workspace has to exist
-    before provider settings can be read from it, the tool registry has to exist
-    before the orchestrator that owns it, MCP has to finish starting before
-    any :class:`~mitocode.core.agent.agent_session.AgentSession` is created
-    because a session snapshots the registry in its constructor, and skills and
-    templates have to finish being discovered before the orchestrator is built
-    because the system prompt carries both catalogues.
-
-    A malformed *default* ``<workspace>/.mitocode/mcp.json`` only disables MCP
-    and is reported through ``ui.warn``; a malformed explicit ``--mcp-config``
-    file is the user's own pointer and aborts startup.
-
-    When *restore* carries a saved session document, the main session is not
-    created but rebuilt from it: the registry is reset, the tree is restored
-    with its original ids and the message blocks are filled in.  Any failure
-    is logged, the registry is cleaned again and a fresh ``Main`` session is
-    created instead; the failure never aborts startup.
+    A malformed default `<workspace>/.mitocode/mcp.json` only disables MCP and
+    is reported through `ui.warn`; a malformed explicit `--mcp-config` file
+    aborts startup. If restoring `restore` fails, a fresh `Main` session is
+    created instead of aborting startup.
 
     Args:
         args: Parsed command line arguments.
         ui: Console surface used for startup warnings.
         approver: Approval policy installed in the tool context.
-        restore: A validated session document from ``SessionStore.load``, or
-            ``None`` to start a brand-new session.
+        restore: A validated session document from `SessionStore.load`, or
+            `None` to start a brand-new session.
 
     Returns:
         The started components, including the main session, and whether the
@@ -1187,23 +1124,22 @@ async def _start_mcp(
 ) -> "tuple[Optional[McpManager], str]":
     """Read the MCP configuration and start every configured server.
 
-    A manager whose ``start()`` raises -- including a cancellation that lands
-    while servers are still connecting -- is stopped before the exception
-    propagates, so no stdio subprocess outlives the failed startup.
+    A manager whose `start()` raises, including cancellation, is stopped before
+    the exception propagates.
 
     Args:
-        args: Parsed command line arguments, carrying ``--no-mcp`` and
-            ``--mcp-config``.
+        args: Parsed command line arguments, carrying `--no-mcp` and
+            `--mcp-config`.
         workspace: Resolved workspace, used to find the default file.
         tool_manager: Registry the servers' tools are published into.
         ui: Console surface used when the default file is unusable.
 
     Returns:
-        ``(manager, error)``: the live manager or ``None``, plus the message
-        explaining why MCP is off (``""`` when it is on or simply absent).
+        `(manager, error)`: the live manager or `None`, plus the message
+        explaining why MCP is off (`""` when it is on or simply absent).
 
     Raises:
-        MitoCodeCliConfigError: The explicit ``--mcp-config`` file is missing,
+        MitoCodeCliConfigError: The explicit `--mcp-config` file is missing,
             unreadable or invalid. The message names the file and never a
             configuration value.
     """

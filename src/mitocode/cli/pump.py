@@ -1,33 +1,7 @@
-"""Single consumer of the orchestrator's event queue that drives the CLI UI.
+"""Single consumer of the orchestrator's event queue that drives CLI rendering.
 
-The CLI has exactly one :class:`EventPump` task for the whole process. It reads
-``(agent_id, event)`` tuples from ``orchestrator.event_queue`` and renders them
-through :class:`~mitocode.cli.ui.CliUI`. Keeping a single consumer is what makes
-the transcript orderly: the UI never needs a lock, because nothing else writes
-to it from an event.
-
-Two rules shape the rendering. The main agent owns the transcript, so its
-tokens, tool lines, cancellations and failures are all shown. A background
-agent only gets a dim ``↳ <agent>`` line per tool call and turn boundary: its
-prose never reaches the main reading area, which the user can inspect with
-``/agents`` instead.
-
-:meth:`EventPump.wait_idle` is the second half of the contract. A turn is only
-allowed to redraw the prompt once every event it produced has been rendered, so
-the last token cannot be lost. The pump therefore counts events that have been
-taken off the queue but not handled yet (:attr:`EventPump._pending`) and
-``wait_idle`` waits on a condition until that count is zero *and* the queue is
-empty. Two details make that exact:
-
-* An item is removed from the queue and counted as pending without an
-  intervening ``await``, so no other coroutine can ever observe "queue empty,
-  nothing pending" between the two steps.
-* Waiters re-test both values while holding the condition lock, and the pump
-  signals the condition under the same lock after handling an event.
-
-Handlers are deliberately synchronous. Everything they call -- the streaming
-renderer and the UI's print methods -- is synchronous too, so an event cannot
-stop half-rendered; the only suspension point in the loop is the queue itself.
+Reads `(agent_id, event)` tuples and renders them through `CliUI`, with
+`EventPump.wait_idle` reporting when all queued events have been rendered.
 """
 
 from __future__ import annotations
@@ -74,22 +48,8 @@ def _describe(payload: Any) -> str:
 class EventPump:
     """Render orchestrator events into the CLI until cancelled.
 
-    One instance lives for the whole process. The REPL starts :meth:`run` as a
-    task and awaits :meth:`wait_idle` at the end of every turn; commands may
-    replace :attr:`CliState.main_id` at any time (``/clear`` does), so every
-    event handler reads it afresh instead of caching the main agent's id.
-
-    Attributes:
-        _queue: Source of ``(agent_id, event)`` tuples; the orchestrator owns
-            the writing end.
-        _ui: Terminal surface every line is rendered through.
-        _state: Mutable process state the pump reads (main id, agents, verbose,
-            workspace) and updates (agent table, counters).
-        _cond: Condition signalled whenever the pump becomes idle.
-        _pending: Events taken off the queue whose handler has not finished yet.
-        _calls: ``(agent_id, call id)`` to ``(tool name, arguments)``, so a
-            result can be formatted with the arguments of its own call even
-            when two agents reuse a call id.
+    Use one instance per process: start `run()` as a task and await `wait_idle()`
+    at the end of each turn to ensure all queued events have been rendered.
     """
 
     def __init__(

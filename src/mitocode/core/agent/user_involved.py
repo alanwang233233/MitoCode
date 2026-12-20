@@ -1,13 +1,7 @@
-"""User-Involved level parsing and prompt synchronization.
+"""Parse and update `User-Involved` participation levels in system prompts.
 
-The ultrateam workflow reads its participation level from a
-``User-Involved: <value>`` line in the system prompt.  The canonical levels
-are ``Sleep``, ``None``, ``Low``, ``Medium``, ``High`` and ``All`` (matched
-case-insensitively); an absent, empty or unrecognised value means ``Low``.
-
-The helpers live in ``core.agent`` because both the CLI (``/involved``,
-``build_system_prompt``, session switching) and the orchestrator (template
-children inheriting the current default) need the same pure string rules.
+Levels are `Sleep`, `None`, `Low`, `Medium`, `High`, and `All`, matched
+case-insensitively; missing or unrecognised values default to `Low`.
 """
 
 from __future__ import annotations

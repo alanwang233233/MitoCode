@@ -1,12 +1,4 @@
-"""Agent templates: declarative session seeds discovered from three roots.
-
-A template is a directory holding a ``template.json`` whose ``session_autoload``
-blocks are replayed into a session at creation time.  This package owns the
-format (:mod:`.template_json`), the discovery (:mod:`.template_manager`) and the
-types they share (:mod:`.template`); applying a template to a live session lives
-in :mod:`.apply`, which is imported explicitly by the orchestrator so that
-importing the data types never drags in the agent runtime.
-"""
+"""Declarative agent template parsing, discovery, and application."""
 
 from mitocode.core.agent.template.template import (
     WORKSPACE_PLACEHOLDER,
