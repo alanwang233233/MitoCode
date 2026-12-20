@@ -373,9 +373,7 @@ def test_build_system_prompt_without_a_slot_still_appends_the_skills_section(tmp
 
 def test_build_system_prompt_lists_the_registered_tools(tmp_path):
     """The model must know which names exist before it calls any of them."""
-    prompt = build_system_prompt(
-        tmp_path, tools=("Grep", "Read", "mcp__docs__search")
-    )
+    prompt = build_system_prompt(tmp_path, tools=("Grep", "Read", "mcp__docs__search"))
 
     assert "## Registered Tools" in prompt
     assert "Read" in prompt
@@ -408,9 +406,9 @@ def test_build_system_prompt_lists_mcp_servers_with_their_state(tmp_path):
     assert "## MCP Servers" in prompt
     assert "- docs: connected, 2 tool(s) registered" in prompt
     assert "- github-copilot: failed, no tools registered" in prompt
-    assert "RuntimeError: Client failed to connect" in prompt, (
-        "the failure reason must reach the prompt, collapsed to one line"
-    )
+    assert (
+        "RuntimeError: Client failed to connect" in prompt
+    ), "the failure reason must reach the prompt, collapsed to one line"
     assert "- legacy: disabled in configuration" in prompt
 
 
@@ -453,9 +451,7 @@ def test_build_system_prompt_renders_unknown_states_generically(tmp_path):
     """disconnected — and any state a future build adds — still gets a line."""
     prompt = build_system_prompt(
         tmp_path,
-        mcp_status={
-            "s": McpServerStatus(state="disconnected", error="", tool_count=0)
-        },
+        mcp_status={"s": McpServerStatus(state="disconnected", error="", tool_count=0)},
     )
 
     assert "- s: disconnected, no tools registered" in prompt
@@ -1630,6 +1626,6 @@ def test_packaged_general_template_builds_a_low_user_involved_prompt(tmp_path):
 
     prompt = build_system_prompt(tmp_path, persona=persona)
 
-    assert "User-Involved: Low" in prompt, (
-        "an absent level must be filled in with the default at build time"
-    )
+    assert (
+        "User-Involved: Low" in prompt
+    ), "an absent level must be filled in with the default at build time"

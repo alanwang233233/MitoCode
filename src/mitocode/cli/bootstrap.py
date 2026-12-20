@@ -547,7 +547,7 @@ def build_system_prompt(
     persona: Optional[AgentTemplate] = None,
     user_involved: Optional[str] = None,
     tools: Sequence[str] = (),
-    mcp_status: Optional[Mapping[str, McpServerStatus]] = None,
+    mcp_status: Optional[Mapping[str, Any]] = None,
     mcp_unavailable: str = "",
 ) -> str:
     """Render the default system prompt for one workspace.
@@ -578,11 +578,12 @@ def build_system_prompt(
             The ``/involved`` command keeps the live prompt's line in sync.
         tools: Every registered tool name, listed so the model calls only
             names that exist.  Empty — the default — adds no section.
-        mcp_status: One :class:`~mitocode.core.mcp.mcp_manager.McpServerStatus`
-            per configured server, listed with its state and its failure
-            reason.  ``None`` — the default — adds no section, which is how
-            "not configured" stays distinguishable from "configured but
-            broken".
+        mcp_status: One server snapshot per configured server -- an
+            :class:`~mitocode.core.mcp.mcp_manager.McpServerStatus`, or a
+            plain dict with the same fields (both render identically) --
+            listed with its state and its failure reason.  ``None`` — the
+            default — adds no section, which is how "not configured" stays
+            distinguishable from "configured but broken".
         mcp_unavailable: Why MCP could not be started at all, rendered as its
             own statement.  Empty — the default — adds nothing.
 
@@ -612,9 +613,7 @@ def build_system_prompt(
     if SKILLS_PLACEHOLDER in prompt:
         # The persona asked for the catalogue in place; fill the slot whether
         # or not anything was discovered, and never also append the section.
-        prompt = prompt.replace(
-            SKILLS_PLACEHOLDER, catalogue or SKILLS_EMPTY_CATALOGUE
-        )
+        prompt = prompt.replace(SKILLS_PLACEHOLDER, catalogue or SKILLS_EMPTY_CATALOGUE)
     elif catalogue:
         prompt += SKILLS_PROMPT_SECTION.format(skills=catalogue)
     if tools:
@@ -658,10 +657,11 @@ def _mcp_catalogue(statuses: Mapping[str, Any]) -> str:
         except (TypeError, ValueError):
             count = 0
         reason = f": {error}" if error else ""
+        held = f", {count} tool(s) registered" if count else ", no tools registered"
         if state == "connected":
-            lines.append(f"- {name}: connected, {count} tool(s) registered")
+            lines.append(f"- {name}: connected{held}")
         elif state == "failed":
-            lines.append(f"- {name}: failed, no tools registered{reason}")
+            lines.append(f"- {name}: failed{held}{reason}")
         elif state == "disabled":
             lines.append(f"- {name}: disabled in configuration")
         else:
@@ -669,7 +669,6 @@ def _mcp_catalogue(statuses: Mapping[str, Any]) -> str:
             # count is rendered as the snapshot reports it rather than
             # hardcoded to zero, so the prompt cannot outlive a future state
             # that keeps tools registered while disconnected.
-            held = f", {count} tool(s) registered" if count else ", no tools registered"
             lines.append(f"- {name}: {state}{held}{reason}")
     return "\n".join(lines)
 

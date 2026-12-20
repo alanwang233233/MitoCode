@@ -105,7 +105,9 @@ def _is_system_text(block: Any) -> bool:
     return isinstance(block, _PlainTextMessageBlock) and block.role == "system"
 
 
-def _build_block(raw: Mapping[str, Any], workspace: Optional[Path], agent_id: int) -> Any:
+def _build_block(
+    raw: Mapping[str, Any], workspace: Optional[Path], agent_id: int
+) -> Any:
     """Build one internal message block from a validated template block.
 
     Args:
@@ -130,9 +132,7 @@ def _build_block(raw: Mapping[str, Any], workspace: Optional[Path], agent_id: in
     kind = raw.get("kind")
     if kind == "text":
         message = render_text(str(raw["message"]), workspace)
-        block = _PlainTextMessageBlock(
-            raw["role"], render_agent_id(message, agent_id)
-        )
+        block = _PlainTextMessageBlock(raw["role"], render_agent_id(message, agent_id))
         block.reasoning_content = str(raw.get("reasoning_content", ""))
         return block
     if kind == "tool_call":
