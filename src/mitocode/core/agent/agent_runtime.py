@@ -82,6 +82,15 @@ class AgentRuntime:
                 yield {"event": "system.cancelled"}
                 break
 
+            # Safe injection point: before a model request starts.  Nothing is
+            # streaming yet and no tool is executing, so draining events here
+            # cannot interleave with either forbidden phase.
+            session.inject_pending_system_events()
+            if session.is_cancelled():
+                # A delivery callback may have cancelled the session while it
+                # ran; do not issue a model request after that cancellation.
+                yield {"event": "system.cancelled"}
+                break
             standard_messages = session.build_standard_context()
             stream = await session.provider.chat(
                 tools=session.tool_schemas if session.tool_schemas else None,
@@ -262,6 +271,16 @@ class AgentRuntime:
                 # message before the next round.
                 session.seal_round_reasoning()
 
+                # Safe injection point: every tool call of this round has
+                # returned and its result is in the history.  Draining here
+                # keeps the OpenAI role order valid — all `tool` messages
+                # directly follow their assistant `tool_calls`, and the
+                # System Event user prompt comes after the whole batch.  A
+                # cancellation requested while a tool was running suppresses
+                # injection so the loop's next iteration can stop cleanly.
+                if not session.is_cancelled():
+                    session.inject_pending_system_events()
+
                 # Loop continues back to `while True` to submit the tool
                 # execution results back to the LLM.
                 continue
@@ -274,4 +293,17 @@ class AgentRuntime:
                     "reason": stream_finished_reason,
                 }
                 session.seal_round_reasoning()
+
+                # A consumer may cancel while handling finished.standard;
+                # that cancellation must win over injecting anything new.
+                if session.is_cancelled():
+                    yield {"event": "system.cancelled"}
+                    break
+
+                # The turn just went idle.  Any System Event that arrived
+                # while the model was streaming is injected now; the loop
+                # continues so the agent can act on it inside the same run.
+                # With nothing pending the run ends as before.
+                if session.inject_pending_system_events():
+                    continue
                 break

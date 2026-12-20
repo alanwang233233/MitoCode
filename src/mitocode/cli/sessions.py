@@ -278,6 +278,49 @@ def _block_from_dict(data: Mapping[str, Any]) -> Optional[Any]:
     return None
 
 
+def _serialize_agent_payload(
+    node: Mapping[str, Any], session: Any, secrets: Sequence[str]
+) -> dict:
+    """Serialize one live session for persistence or a switch-rollback snapshot.
+
+    Queued System Events that have not been injected yet are written under
+    ``pending_system_events`` so a save, restore or rollback does not lose a
+    background completion that is still buffered.
+
+    Args:
+        node: Tree snapshot entry for the session.
+        session: Live agent session.
+        secrets: Literal secret values scrubbed from every string.
+
+    Returns:
+        One agent record in the session schema shape.
+    """
+    system_events = getattr(session, "system_events", None)
+    pending_events = [
+        redact_secrets_in(event.content, secrets)
+        for event in (system_events.pending_events() if system_events else [])
+        if event.active
+    ]
+    payload = {
+        "agent_id": node.get("id"),
+        "name": str(node.get("name", "") or ""),
+        "description": str(node.get("description", "") or ""),
+        "parent_id": node.get("parent_id"),
+        "sub_agent_ids": list(node.get("sub_agent") or []),
+        "system_prompt": redact_secrets_in(
+            getattr(session, "system_prompt", ""), secrets
+        ),
+        "messages": [
+            record
+            for record in (block_to_dict(block, secrets) for block in session.messages)
+            if record is not None
+        ],
+    }
+    if pending_events:
+        payload["pending_system_events"] = pending_events
+    return payload
+
+
 def serialize_tree(
     orchestrator: Any,
     *,
@@ -316,23 +359,7 @@ def serialize_tree(
         session = orchestrator.get_session(agent_id)
         if session is None:
             continue
-        agents.append(
-            {
-                "agent_id": agent_id,
-                "name": str(node.get("name", "") or ""),
-                "description": str(node.get("description", "") or ""),
-                "parent_id": node.get("parent_id"),
-                "sub_agent_ids": list(node.get("sub_agent") or []),
-                "system_prompt": redact_secrets_in(session.system_prompt, secrets),
-                "messages": [
-                    record
-                    for record in (
-                        block_to_dict(block, secrets) for block in session.messages
-                    )
-                    if record is not None
-                ],
-            }
-        )
+        agents.append(_serialize_agent_payload(node, session, secrets))
     return {
         "schema_version": SCHEMA_VERSION,
         "session_id": session_id,
@@ -370,6 +397,11 @@ def restore_agent_messages(session: Any, agent_record: Mapping[str, Any]) -> Non
         for block in (_block_from_dict(item) for item in messages)
         if block is not None
     ]
+    pending_events = agent_record.get("pending_system_events")
+    if isinstance(pending_events, list):
+        for content in pending_events:
+            if isinstance(content, str) and content.strip():
+                session.post_system_event(content, source="restored")
 
 
 def display_messages_from_record(record: Mapping[str, Any]) -> List[Any]:
@@ -609,6 +641,12 @@ def validate_record(record: object) -> Optional[str]:
             return "every agent needs an integer agent_id"
         if not isinstance(agent.get("messages"), list):
             return f"agent {agent_id} needs a list messages field"
+        pending_events = agent.get("pending_system_events")
+        if pending_events is not None and (
+            not isinstance(pending_events, list)
+            or not all(isinstance(item, str) for item in pending_events)
+        ):
+            return f"agent {agent_id} pending_system_events must be a list of strings"
         if agent_id in agent_ids:
             return f"duplicate agent_id {agent_id}"
         agent_ids.add(agent_id)
@@ -897,26 +935,7 @@ class SessionManager:
             session = self._orchestrator.get_session(agent_id)
             if session is None:
                 continue
-            agents.append(
-                {
-                    "agent_id": agent_id,
-                    "name": str(node.get("name", "") or ""),
-                    "description": str(node.get("description", "") or ""),
-                    "parent_id": node.get("parent_id"),
-                    "sub_agent_ids": list(node.get("sub_agent") or []),
-                    "system_prompt": redact_secrets_in(
-                        getattr(session, "system_prompt", ""), self._redact_secrets
-                    ),
-                    "messages": [
-                        record
-                        for record in (
-                            block_to_dict(block, self._redact_secrets)
-                            for block in session.messages
-                        )
-                        if record is not None
-                    ],
-                }
-            )
+            agents.append(_serialize_agent_payload(node, session, self._redact_secrets))
         return agents
 
     async def _restore_agents(self, agents: List[dict]) -> bool:

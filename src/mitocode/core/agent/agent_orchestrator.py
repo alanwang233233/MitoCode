@@ -5,7 +5,7 @@ import copy
 import re
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from loguru import logger as loguru_logger
 
@@ -18,6 +18,7 @@ from .user_involved import find_user_involved, sync_session_user_involved
 from ..bridge.event_adapter import EventBridge
 from ..chat_provider.sample_chat_provider import SampleChatProvider
 from ..chat_provider.scenario_provider import ScenarioProvider
+from ..system_event import SystemEvent
 from ..tool.tool_manager import ToolManager
 
 logger = loguru_logger.bind(name=__name__)
@@ -407,6 +408,158 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         if task is not None:
             task.cancel()
 
+    def post_system_event(
+        self,
+        agent_id: int,
+        content: str,
+        *,
+        source: str = "",
+        on_delivered: Optional[Callable[[], None]] = None,
+    ) -> Optional[SystemEvent]:
+        """Queue a System Event for *agent_id*, waking it if it is idle.
+
+        This is the component-facing entry point: a Background task or any
+        other producer calls it without knowing whether the agent is
+        currently thinking, calling a tool, or sitting idle.
+
+        * A session that is not idle only receives the event into its
+          buffer; the runtime injects it at the next safe point (after tool
+          results, or after the current turn finishes).  A running turn is
+          never cancelled.
+        * An idle session is injected immediately as a user prompt and a new
+          run task is started, so the agent reacts to the event without
+          waiting for the user to type anything.
+
+        Synchronous by design so producers such as the Background registry
+        can call it from settlement paths without introducing an await point
+        between deciding an event is owed and posting it.  When no event loop
+        is running the event is only buffered: no run can be started outside
+        a loop.
+
+        Args:
+            agent_id: Target session id.
+            content: Prompt fragment to inject.
+            source: Optional producer label for diagnostics.
+            on_delivered: Optional callback fired once when the event is
+                actually injected (immediately for an idle wake).
+
+        Returns:
+            The queued :class:`SystemEvent`, or ``None`` when no session is
+            registered under *agent_id* (nothing is buffered in that case).
+        """
+        session = self._sessions.get(agent_id)
+        if session is None:
+            return None
+        event = session.post_system_event(
+            content, source=source, on_delivered=on_delivered
+        )
+        self._deliver_pending_if_idle(agent_id, session)
+        return event
+
+    def _deliver_pending_if_idle(
+        self, agent_id: int, session: AgentSession, *, allow_error: bool = False
+    ) -> bool:
+        """Inject buffered events into an idle session and wake it.
+
+        Wakeable states are :attr:`AgentState.IDLE` and
+        :attr:`AgentState.FINISHED` — an agent that is available or just
+        completed a normal turn.  ``RUNNING`` is busy (the runtime owns the
+        next injection point), and ``CANCELLED`` stops are never restarted
+        automatically: an event that arrives after the user stopped the agent
+        stays buffered until the next explicit user message.  ``ERROR`` is
+        likewise not restarted by external posts, except when *allow_error*
+        is set by a run's own failure cleanup so an event queued during the
+        failed request is not stranded.
+
+        Args:
+            agent_id: Session id whose run task slot to inspect.
+            session: The session to wake.
+            allow_error: Permit waking an ``ERROR`` session (used by failed
+                run cleanup).
+
+        Returns:
+            ``True`` when events were injected and a new run task scheduled.
+        """
+        task = self._tasks.get(agent_id)
+        if task is not None and not task.done():
+            return False
+        wakeable = session.state in (AgentState.IDLE, AgentState.FINISHED) or (
+            allow_error and session.state is AgentState.ERROR
+        )
+        if not wakeable:
+            return False
+        if not session.has_pending_system_events():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        # Claim the session before injection runs its callbacks.  An
+        # on_delivered callback may post another event for this same agent;
+        # with the state still showing the old idle value, that re-entrant
+        # post would start a second wake and create two concurrent run loops
+        # on one history.  Marking RUNNING first makes the re-entrant post
+        # buffer only, and the single run's top-of-loop injection delivers it.
+        previous_state = session.state
+        session.state = AgentState.RUNNING
+        injected = session.inject_pending_system_events(resume=True)
+        if not injected:
+            session.state = previous_state
+            return False
+        self._schedule_run_task(agent_id, loop)
+        self._push_tree_sync_nowait()
+        return True
+
+    def _schedule_run_task(
+        self, agent_id: int, loop: asyncio.AbstractEventLoop
+    ) -> asyncio.Task:
+        """Create and track a run task with cleanup for pre-start cancels.
+
+        A task cancelled before its coroutine takes its first step never runs
+        ``_run_session``'s ``finally`` block.  Without a done callback the
+        session would stay ``RUNNING`` with no live task and refuse all
+        future idle wakes.  The callback is guarded by task identity so it
+        never touches the state or slot of a newer run.
+
+        Args:
+            agent_id: Session id the task will run.
+            loop: Running event loop.
+
+        Returns:
+            The tracked asyncio task.
+        """
+        task = loop.create_task(self._run_session(agent_id))
+        self._tasks[agent_id] = task
+        task.add_done_callback(
+            lambda done, aid=agent_id: self._on_run_task_done(aid, done)
+        )
+        return task
+
+    def _on_run_task_done(self, agent_id: int, task: asyncio.Task) -> None:
+        """Reconcile a run task that was cancelled before its body started.
+
+        Args:
+            agent_id: Session id the task belonged to.
+            task: The finished asyncio task.
+        """
+        if not task.cancelled():
+            return
+        if self._tasks.get(agent_id) is not task:
+            return
+        self._tasks[agent_id] = None
+        session = self._sessions.get(agent_id)
+        if session is not None and session.state is AgentState.RUNNING:
+            session.state = AgentState.CANCELLED
+            self._push_tree_sync_nowait()
+
+    def _push_tree_sync_nowait(self) -> None:
+        """Queue a tree snapshot without awaiting (for synchronous callers)."""
+        snapshot = self.get_tree_snapshot()
+        try:
+            self.event_queue.put_nowait((-1, {"type": "sync", "agents": snapshot}))
+        except asyncio.QueueFull:
+            pass
+
     async def send_message(self, agent_id: int, message: str) -> asyncio.Task | None:
         """Send a user message to a session and start its run loop.
 
@@ -436,9 +589,7 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         session.state = AgentState.RUNNING
         await self._push_tree_sync()
 
-        task = asyncio.create_task(self._run_session(agent_id))
-        self._tasks[agent_id] = task
-        return task
+        return self._schedule_run_task(agent_id, asyncio.get_running_loop())
 
     def has_active_tasks(self) -> bool:
         """Return whether any session currently has a live run task.
@@ -472,6 +623,12 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # Queued System Events die with their sessions.  Mark them delivered
+        # so their producers (for example Background) know the completion is
+        # final and cannot be claimed again or redirected to a new session
+        # that reuses the same agent id after the reset.
+        for session in self._sessions.values():
+            session.settle_pending_system_events()
         self._sessions.clear()
         self._tasks.clear()
         self._counter = 0
@@ -508,6 +665,7 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
             # The session was destroyed before this task got scheduled.
             return
         cancel_event_seen = False
+        run_failed = False
         try:
             async for raw_event in AgentRuntime.run(session):
                 if raw_event.get("event") == "system.cancelled":
@@ -544,10 +702,16 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
                 )
             )
             session.state = AgentState.ERROR
+            run_failed = True
         finally:
             if self._tasks.get(agent_id) is asyncio.current_task():
                 self._tasks[agent_id] = None
             await self._push_tree_sync()
+            if run_failed and session.state is AgentState.ERROR:
+                # An event posted while the failed request was in flight is
+                # still buffered; deliver it now instead of stranding it until
+                # some unrelated later prompt or event arrives.
+                self._deliver_pending_if_idle(agent_id, session, allow_error=True)
 
     def _emit_synthetic_cancel(self, agent_id: int, cancel_event_seen: bool) -> None:
         """Queue the cancellation event a hard task kill never let the runtime yield.

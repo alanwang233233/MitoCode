@@ -167,8 +167,22 @@ CANCELLED_TEXT = "cancelled before it finished"
 #: "timed out" without them tells the model nothing it can act on.
 TIMEOUT_TEXT = "timed out after {timeout} ms"
 
-#: Template for the notification body handed to ``send_message``.
+#: Template for the notification body handed to ``send_message`` by the
+#: legacy manual dispatch path.
 NOTIFICATION_TEXT = "Background task {handle} finished ({state}):\n{result}"
+
+#: Prompt delivered through the owning agent's System Event buffer when a
+#: detached call settles.  It carries the outcome and the usage rule the model
+#: must follow: prefer waiting for the event, treat ``BackgroundResult`` as a
+#: fallback only, and do not try to collect a result that already arrived by
+#: event because it is no longer claimable.
+BACKGROUND_EVENT_TEXT = (
+    "Background task {handle} finished ({state}):\n{result}\n\n"
+    "This result was delivered through a System Event. Prefer waiting for the "
+    "System Event; BackgroundResult is only a fallback. Once a result has been "
+    "delivered through a System Event it can no longer be claimed with "
+    "BackgroundResult."
+)
 
 
 class TaskState(Enum):
@@ -252,6 +266,14 @@ class BackgroundTask:
     timeout: int
 
 
+#: Callable supplied at launch to route a settled task into the caller's
+#: System Event buffer.  It receives a snapshot of the terminal record and an
+#: ``on_delivered`` callback to invoke once the event actually reaches the
+#: conversation.  Returning ``None`` means no event was queued; any other
+#: value is treated as a cancellation token with an optional ``cancel()``.
+EventNotifier = Callable[[BackgroundTask, Callable[[], None]], Any]
+
+
 class BackgroundRegistry:
     """Tracks detached tool calls and the notifications they still owe.
 
@@ -293,6 +315,27 @@ class BackgroundRegistry:
         # handle -> how many delivery attempts have failed.  Survives a
         # successful delivery so a handle that flaps does not reset its budget.
         self._attempts: Dict[str, int] = {}
+        # --- System Event delivery (per-launch notifier) -------------------
+        # handle -> notifier callback supplied by the Background tool.  A
+        # registry launched directly without one keeps the legacy manual
+        # dispatch_pending behaviour untouched.
+        self._notifiers: Dict[str, EventNotifier] = {}
+        # Handles for which an event was successfully queued or delivered.
+        # Excluded from pending_notifications so legacy dispatch cannot send
+        # the same completion twice.
+        self._event_announced: Set[str] = set()
+        # Handles whose notifier has already been invoked.  Separate from
+        # `_event_announced` so a notifier that returns None (no event queued)
+        # is still attempted at most once and legacy dispatch stays available.
+        self._event_attempted: Set[str] = set()
+        # Handles whose result was actually injected into a conversation via
+        # their System Event.  These are spent: BackgroundResult must refuse
+        # them with a distinct "delivered via System Event" message.
+        self._event_delivered: Set[str] = set()
+        # handle -> cancellation token (the SystemEvent) for an event that is
+        # queued but not yet injected.  collect() cancels it before spending
+        # the result through the fallback path.
+        self._event_tokens: Dict[str, Any] = {}
         self._counter = 0
 
     def launch(
@@ -301,6 +344,7 @@ class BackgroundRegistry:
         *,
         caller_id: Optional[int],
         timeout: int,
+        notify: Optional[EventNotifier] = None,
     ) -> str:
         """Start *coro_factory* as a detached task and return its handle.
 
@@ -317,6 +361,14 @@ class BackgroundRegistry:
                 task can be collected but never notified.
             timeout: Ceiling in milliseconds.  A non-positive or ``None``
                 value falls back to :data:`DEFAULT_TIMEOUT_MS`.
+            notify: Optional System Event sink.  When supplied and
+                *caller_id* is not ``None``, it is invoked once when the task
+                reaches a terminal state; it receives a snapshot of the
+                record and an ``on_delivered`` callback, and returns a
+                cancellation token (or ``None`` when no event was queued).
+                Without a notifier the record stays in the legacy
+                :meth:`pending_notifications` / :meth:`dispatch_pending`
+                flow.
 
         Returns:
             The fresh handle, ``bg_1`` for the first launch on this registry.
@@ -345,6 +397,8 @@ class BackgroundRegistry:
             timeout=timeout if timeout else DEFAULT_TIMEOUT_MS,
         )
         self._records[handle] = record
+        if notify is not None and caller_id is not None:
+            self._notifiers[handle] = notify
         # The single task.  Never re-wrapped: see the module docstring on why
         # a second wait_for around a task orphans it.
         task = loop.create_task(
@@ -406,6 +460,15 @@ class BackgroundRegistry:
         if record.state is TaskState.RUNNING:
             return replace(record)
         outcome = replace(record)
+        # A result claimed through the fallback path makes any still-buffered
+        # System Event about it stale: cancel it so the model is not handed
+        # the same outcome twice.  The token is the SystemEvent itself, whose
+        # cancel() is a no-op if it already reached the conversation.
+        token = self._event_tokens.pop(handle, None)
+        if token is not None:
+            cancel = getattr(token, "cancel", None)
+            if callable(cancel):
+                cancel()
         # Spent.  Clearing the text is what makes a second call answer
         # COLLECTED rather than repeating an answer the model already has.
         record.state = TaskState.COLLECTED
@@ -417,19 +480,106 @@ class BackgroundRegistry:
 
         Returns:
             Copies of every record in a terminal state that has not been
-            claimed by :meth:`mark_delivered` or retired by
-            :meth:`_abandon`, and whose result has not been spent through
-            :meth:`collect` — a collected task has already told the model, so
-            announcing it again would be noise.  Ordered by launch.
+            claimed by :meth:`mark_delivered`, retired by :meth:`_abandon`,
+            announced through a System Event notifier, or whose result has
+            not been spent through :meth:`collect` — a collected task has
+            already told the model, so announcing it again would be noise.
+            Ordered by launch.
         """
         pending: List[BackgroundTask] = []
         for record in self._records.values():
             if record.state not in TERMINAL_STATES:
                 continue
-            if record.handle in self._delivered or record.handle in self._abandoned:
+            if (
+                record.handle in self._delivered
+                or record.handle in self._abandoned
+                or record.handle in self._event_announced
+            ):
                 continue
             pending.append(replace(record))
         return pending
+
+    def was_event_delivered(self, handle: str) -> bool:
+        """Return whether *handle*'s result was injected through a System Event.
+
+        A result delivered by event is spent just like one collected through
+        :meth:`collect`, but the two are distinguished so ``BackgroundResult``
+        can tell the model *why* it cannot claim the result again.
+
+        Args:
+            handle: The background handle to check.
+
+        Returns:
+            ``True`` only after the event carrying this handle's outcome was
+            actually injected into the agent's conversation.
+        """
+        return handle in self._event_delivered
+
+    def _announce(self, record: BackgroundTask) -> None:
+        """Offer a settled record to its System Event notifier exactly once.
+
+        Called from every path that finishes a record with an outcome the
+        owning agent should hear about (done, failed, timed out).  Cancelled
+        tasks are deliberately not announced: cancellation is how teardown
+        stops detached work (session switch, shutdown), and waking an idle
+        agent with a cancellation notice would resurrect a run during that
+        teardown.  Idempotent: the handle is remembered once a notifier was
+        attempted, so the wrapper's outer settlement and inner outcome cannot
+        notify twice, and a delivered-synchronously event never leaves a
+        stale cancellation token behind.
+
+        A notifier that raises or returns ``None`` leaves the record out of
+        :attr:`_event_announced`, so it stays collectable through
+        ``BackgroundResult`` and visible to the legacy dispatch path.
+
+        Args:
+            record: The terminal record to announce.  Mutated only if the
+                notifier delivers the event synchronously through
+                ``on_delivered``.
+        """
+        handle = record.handle
+        notifier = self._notifiers.get(handle)
+        if notifier is None or handle in self._event_attempted:
+            return
+        if record.state not in TERMINAL_STATES:
+            return
+        self._event_attempted.add(handle)
+
+        def _on_delivered() -> None:
+            self._mark_event_delivered(handle)
+
+        try:
+            token = notifier(replace(record), _on_delivered)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.opt(exception=exc).error(
+                "System Event notification for background handle '{}' failed; "
+                "the result stays collectable with BackgroundResult.",
+                handle,
+            )
+            return
+        if token is None:
+            return
+        self._event_announced.add(handle)
+        if handle not in self._event_delivered:
+            self._event_tokens[handle] = token
+
+    def _mark_event_delivered(self, handle: str) -> None:
+        """Spend a record after its System Event entered the conversation.
+
+        Only a terminal record transitions: a callback arriving after the
+        result was already collected (or after the record was cancelled and
+        collected) is stale and must not relabel the spent reason.
+
+        Args:
+            handle: The background handle whose event was injected.
+        """
+        record = self._records.get(handle)
+        if record is None or record.state not in TERMINAL_STATES:
+            return
+        self._event_tokens.pop(handle, None)
+        self._event_delivered.add(handle)
+        record.state = TaskState.COLLECTED
+        record.result = ""
 
     def mark_delivered(self, handle: str) -> None:
         """Record that *handle*'s notification has been sent.
@@ -810,6 +960,7 @@ class BackgroundRegistry:
             # cancellation it was just handed.
             record.state = TaskState.TIMEOUT
             record.result = TIMEOUT_TEXT.format(timeout=record.timeout)
+            self._announce(record)
             inner.cancel()
             return
 
@@ -833,10 +984,12 @@ class BackgroundRegistry:
                 type(error).__name__,
                 message,
             )
+            self._announce(record)
             return
 
         record.state = TaskState.DONE
         record.result = _render(inner.result())
+        self._announce(record)
 
     def _on_done(self, handle: str, task: "asyncio.Task[None]") -> None:
         """Settle *handle* if its task ended without recording an outcome.
@@ -896,11 +1049,13 @@ class BackgroundRegistry:
             # outcome.
             record.state = TaskState.DONE
             record.result = ""
+            self._announce(record)
             return
         record.state = TaskState.FAILED
         record.result = (
             f"Error: {type(error).__name__}: {safe_exception_message(error)}"
         )
+        self._announce(record)
 
 
 def _seconds(timeout_ms: int) -> float:

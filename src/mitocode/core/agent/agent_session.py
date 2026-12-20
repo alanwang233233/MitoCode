@@ -6,6 +6,11 @@ from typing import List, Any, Dict, Callable, Optional
 
 from loguru import logger as loguru_logger
 
+from mitocode.core.system_event import (
+    SystemEvent,
+    SystemEventBuffer,
+    format_system_events,
+)
 from mitocode.core.tool.tool_manager import ToolManager
 
 from .agent_node import AgentNode
@@ -40,6 +45,27 @@ class _PlainTextMessageBlock(_MessageBlock):
     def append(self, delta: str):
         """Append a streaming text delta to this block's message."""
         self.message += delta
+
+
+class _SystemEventMessageBlock(_PlainTextMessageBlock):
+    """A user-role prompt injected from the session's System Event buffer.
+
+    Subclasses the plain text block so it serializes, renders and persists
+    exactly like any other user prompt; the type only marks provenance for
+    readers and tests.
+    """
+
+    def __init__(self, message: str, source: str = ""):
+        """Store the merged event prompt as a user message.
+
+        Args:
+            message: Joined System Event contents to inject.
+            source: Optional label of the triggering producer, when every
+                injected event shared one.
+        """
+        super().__init__("user", message)
+        self.source = source
+        self.is_system_event = True
 
 
 class _ToolCallMessageBlock(_MessageBlock):
@@ -200,6 +226,114 @@ class AgentSession:  # pylint: disable=too-many-instance-attributes
         # created for this round, or sealed into a bare assistant message at
         # finish so it is never silently dropped.
         self._pending_reasoning: str = ""
+        # Prompt fragments posted by other components.  They stay here until
+        # an allowed injection point drains them into the conversation; see
+        # mitocode.core.system_event for the contract.
+        self.system_events: SystemEventBuffer = SystemEventBuffer()
+
+    def post_system_event(
+        self,
+        content: str,
+        *,
+        source: str = "",
+        on_delivered: Optional[Callable[[], None]] = None,
+    ) -> SystemEvent:
+        """Queue a System Event for injection at the next allowed moment.
+
+        The buffer is the only thing touched here: no injection happens in
+        this method, so a producer cannot accidentally write into a session
+        that is mid-stream or mid-tool-call.  Use
+        :meth:`inject_pending_system_events` at an allowed injection point.
+
+        Args:
+            content: Prompt text to inject.
+            source: Optional producer label for diagnostics.
+            on_delivered: Optional callback fired once if/when the event is
+                injected into the conversation.
+
+        Returns:
+            The queued :class:`SystemEvent` handle, which can be cancelled
+            while still buffered.
+        """
+        return self.system_events.post(
+            content, source=source, on_delivered=on_delivered
+        )
+
+    def has_pending_system_events(self) -> bool:
+        """Return whether an active System Event is waiting for injection."""
+        return self.system_events.has_pending()
+
+    def inject_pending_system_events(
+        self, *, resume: bool = False
+    ) -> List[SystemEvent]:
+        """Drain pending System Events into one user message at a safe point.
+
+        Callers must only call this at an allowed injection point: while the
+        session is idle, or after all tool results of the current round have
+        been written and before the next model request.  Never call it while
+        a tool is executing or a model response is streaming.
+
+        Args:
+            resume: Clear the cancellation flag before building the next
+                request.  Used when an idle session is awakened for an event;
+                runtime-level injection after a tool result leaves the flag
+                alone so a pending cancellation still stops the run.
+
+        Returns:
+            The events that were injected, in FIFO order.  Empty when there
+            was nothing pending (no message is appended in that case).
+        """
+        events = self.system_events.drain()
+        if not events:
+            return []
+        if resume:
+            self._cancel_event.clear()
+            # A wake-injected event starts a fresh round, like a new user
+            # prompt.  Reasoning left buffered by an interrupted round belongs
+            # to no assistant message and must not replay onto the next one.
+            self._pending_reasoning = ""
+        sources = {event.source for event in events}
+        source = next(iter(sources)) if len(sources) == 1 else ""
+        self.messages.append(
+            _SystemEventMessageBlock(format_system_events(events), source=source)
+        )
+        self._commit_system_events_delivered(events)
+        return events
+
+    @staticmethod
+    def _commit_system_events_delivered(events: List[SystemEvent]) -> None:
+        """Mark a whole injected batch delivered before firing any callback.
+
+        The merged user message already contains every event in *events*, so
+        all of their delivered flags must be committed first.  Otherwise an
+        earlier event's ``on_delivered`` callback could cancel a later event
+        that is already in the prompt, leaving its state inconsistent.
+
+        Args:
+            events: Active events just appended to the conversation.
+        """
+        for event in events:
+            event.mark_delivered(notify=False)
+        for event in events:
+            event.notify_delivered()
+
+    def settle_pending_system_events(self) -> List[SystemEvent]:
+        """Consume queued events when the session itself is being discarded.
+
+        Called by orchestrator teardown after the caller has had its chance to
+        save the conversation.  The prompts will not be injected into this
+        session anymore, but producers are told they were delivered so a
+        Background result cannot later be claimed again or redirected to a
+        new session that reuses the same agent id.
+
+        Returns:
+            The consumed events in FIFO order.
+        """
+        events = self.system_events.drain()
+        if not events:
+            return []
+        self._commit_system_events_delivered(events)
+        return events
 
     def _merge_tools(
         self, tool_manager: ToolManager | None
