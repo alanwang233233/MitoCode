@@ -49,6 +49,7 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         system_prompt: str = "",
         redact_secrets: Sequence[str] = (),
         workspace: Optional[Path] = None,
+        skills_catalogue: Optional[str] = None,
     ):
         """Create an orchestrator.
 
@@ -64,6 +65,12 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
             workspace: Workspace root substituted into a template's
                 ``{workspace}`` placeholder. ``None`` leaves the placeholder
                 visible: a caller with no workspace has no path to put there.
+            skills_catalogue: The rendered skill catalogue (or the
+                empty-catalogue note) a template persona's ``{skills}`` slot
+                takes when one is replayed onto a new session.  ``None`` --
+                the default -- leaves the slot untouched: a caller with no
+                catalogue has nothing to put there, and silently deleting the
+                slot would hide that.
         """
         self._sessions: Dict[int, AgentSession] = {}
         self._tasks: Dict[int, asyncio.Task | None] = {}
@@ -74,6 +81,7 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         )
         self._system_prompt: str = system_prompt or ""
         self._workspace: Optional[Path] = workspace
+        self._skills_catalogue: Optional[str] = skills_catalogue
         self._redact_secrets: tuple[str, ...] = tuple(
             secret for secret in redact_secrets if secret and secret.strip()
         )
@@ -208,6 +216,11 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         self._counter += 1
 
         session_kwargs.setdefault("system_prompt", self._system_prompt)
+        if self._workspace is not None:
+            # The session protects the workspace path when it substitutes
+            # ``{id}``: a path is data the persona quotes, not a placeholder
+            # carrier, even when it literally contains one.
+            session_kwargs.setdefault("workspace", self._workspace)
 
         session = AgentSession(
             agent_id=agent_id,
@@ -221,7 +234,12 @@ class AgentOrchestrator:  # pylint: disable=too-many-instance-attributes
         # Before registration: a template is part of the session's history, and
         # nothing must be able to observe the session between the two states.
         if template is not None:
-            apply_template(session, template, workspace=self._workspace)
+            apply_template(
+                session,
+                template,
+                workspace=self._workspace,
+                skills_catalogue=self._skills_catalogue,
+            )
             level = find_user_involved(self._system_prompt)
             if level is not None:
                 sync_session_user_involved(session, level)

@@ -31,13 +31,25 @@ constructed :class:`AgentSession`) keeps the placeholder visible, the same
 honesty ``render_text`` applies to ``{workspace}`` without a workspace.
 """
 
+#: Marks ``{id}`` occurrences that arrived inside inserted data -- the
+#: workspace path the builder quoted -- for the duration of the substitution.
+#: The sentinel carries no braces, so the blanket replace cannot see it, and
+#: the restore puts the authored path back byte for byte.
+_ID_PROTECT = "\x00id-placeholder\x00"
 
-def render_agent_id(text: str, agent_id: Optional[int]) -> str:
+
+def render_agent_id(
+    text: str, agent_id: Optional[int], workspace: Optional[str] = None
+) -> str:
     """Substitute :data:`AGENT_ID_PLACEHOLDER` in *text* when an id exists.
 
     Args:
         text: Prompt text, possibly carrying ``{id}``.
         agent_id: The session's id, or ``None``/negative when it has none.
+        workspace: The workspace path the prompt already quotes, when known.
+            It is data, not instruction: occurrences of the placeholder inside
+            it survive the substitution, so a directory named with a literal
+            ``{id}`` is not silently renamed in the persona's eyes.
 
     Returns:
         *text* with every ``{id}`` replaced by *agent_id* when the id is a
@@ -45,11 +57,20 @@ def render_agent_id(text: str, agent_id: Optional[int]) -> str:
         only sequences this can never corrupt are ones that do not contain
         the literal -- ``{idx}`` and friends stay as written, while a doubled
         ``{{id}}`` degrades to ``{<agent_id>}``.  A prompt is prose and code,
-        not a format string: only this one named placeholder is substituted.
+        not a format string: only this one named placeholder is substituted,
+        and only outside the protected workspace path.
     """
     if agent_id is None or agent_id < 0 or AGENT_ID_PLACEHOLDER not in text:
         return text
-    return text.replace(AGENT_ID_PLACEHOLDER, str(agent_id))
+    protected = text
+    if workspace:
+        raw = str(workspace)
+        if AGENT_ID_PLACEHOLDER in raw:
+            protected = protected.replace(
+                raw, raw.replace(AGENT_ID_PLACEHOLDER, _ID_PROTECT)
+            )
+    rendered = protected.replace(AGENT_ID_PLACEHOLDER, str(agent_id))
+    return rendered.replace(_ID_PROTECT, AGENT_ID_PLACEHOLDER)
 
 
 class _MessageBlock:
@@ -229,7 +250,14 @@ class AgentSession:  # pylint: disable=too-many-instance-attributes
         self.description: str = settings.get("description", "")
         self.parent_id: int | None = settings.get("parent_id", None)
         self.system_prompt: str = render_agent_id(
-            settings.get("system_prompt", "") or "", self.agent_id
+            settings.get("system_prompt", "") or "",
+            self.agent_id,
+            workspace=settings.get("workspace"),
+        )
+        # Kept for readers that want to know which root this session's prompt
+        # quotes; the path tools read their root from the ToolContext instead.
+        self.workspace: Optional[str] = (
+            str(settings["workspace"]) if settings.get("workspace") else None
         )
         self.sub_agent_ids: List[int] = []
         self.state: AgentState = AgentState.DEFAULT

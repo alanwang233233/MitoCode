@@ -1279,3 +1279,37 @@ class TestReasoningReplay:
         session.append_reasoning_delta("再想想")
         block = session.append_tool_call_block(TOOL_NAME_WEATHER, CALL_ID_PRIMARY)
         assert block.reasoning_content == "再想想"
+
+
+class TestAgentIdWorkspaceProtection:
+    """工作区路径是数据而非占位符载体：其中的 {id} 必须原样保留."""
+
+    def test_agent_id_placeholder_inside_workspace_path_is_protected(
+        self, make_session
+    ):
+        # Act
+        session = make_session(
+            system_prompt="You work in /tmp/project-{id}; you are {id}.",
+            agent_id=5,
+            workspace="/tmp/project-{id}",
+        )
+        # Assert
+        assert (
+            session.system_prompt == "You work in /tmp/project-{id}; you are 5."
+        ), "路径中的 {id} 是目录名的一部分，不应被会话 id 改写"
+
+    def test_workspace_without_the_placeholder_changes_nothing(self, make_session):
+        # Act
+        session = make_session(
+            system_prompt="You work in /tmp/plain; you are {id}.",
+            agent_id=5,
+            workspace="/tmp/plain",
+        )
+        # Assert
+        assert session.system_prompt == "You work in /tmp/plain; you are 5."
+
+    def test_workspace_is_kept_on_the_session(self, make_session):
+        # Act
+        session = make_session(system_prompt="hi", agent_id=1, workspace="/tmp/w")
+        # Assert
+        assert session.workspace == "/tmp/w"

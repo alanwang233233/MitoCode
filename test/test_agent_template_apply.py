@@ -293,7 +293,7 @@ async def test_the_template_is_applied_before_the_session_is_registered(monkeypa
     )
     observed = {}
 
-    def spy(session, template, workspace=None):
+    def spy(session, template, workspace=None, skills_catalogue=None):
         observed["registered"] = orchestrator.get_session(session.agent_id)
         observed["messages"] = [block.message for block in session.messages]
         apply_template(session, template, workspace=workspace)
@@ -385,3 +385,54 @@ async def test_template_child_inherits_orchestrator_user_involved(persona):
     assert "User-Involved: High" in session.system_prompt
     assert "User-Involved: Low" not in session.system_prompt
     assert session.messages[0].message == session.system_prompt
+
+
+# --- the skills slot on the template path -----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_template_child_takes_the_orchestrators_skills_catalogue():
+    """A general-like persona replays with the catalogue the run discovered."""
+    orchestrator = AgentOrchestrator(
+        default_provider=ScenarioProvider(),
+        system_prompt=BASE_PROMPT,
+        skills_catalogue="- alpha: Do alpha things.",
+    )
+
+    session = await orchestrator.create_session(
+        name="child",
+        template=_template([_text("system", "Persona.\n\n## Skills\n\n{skills}\n")]),
+    )
+
+    assert "- alpha: Do alpha things." in session.messages[0].message
+    assert "{skills}" not in session.system_prompt
+
+
+@pytest.mark.asyncio
+async def test_a_template_child_without_a_catalogue_keeps_the_slot():
+    """No catalogue means the slot stays visible, not silently deleted."""
+    orchestrator = AgentOrchestrator(
+        default_provider=ScenarioProvider(), system_prompt=BASE_PROMPT
+    )
+
+    session = await orchestrator.create_session(
+        name="child",
+        template=_template([_text("system", "Persona.\n\n## Skills\n\n{skills}\n")]),
+    )
+
+    assert "{skills}" in session.messages[0].message
+
+
+def test_a_template_replay_never_rewrites_values_it_inserts(tmp_path):
+    """One pass fills the slots; inserted data is never rescanned."""
+    ws = tmp_path / "project-{skills}"
+    session = _session(agent_id=5)
+
+    apply_template(
+        session,
+        _template([_text("system", "at {workspace} and {skills}")]),
+        workspace=ws,
+        skills_catalogue="- alpha: alpha.",
+    )
+
+    assert session.messages[0].message == f"at {ws} and - alpha: alpha."

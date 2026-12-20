@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -52,6 +53,7 @@ from mitocode.cli.config import (
     resolve_provider_config,
     with_user_involved,
 )
+from mitocode.core.agent.agent_session import AGENT_ID_PLACEHOLDER
 from mitocode.core.agent.user_involved import sync_default_user_involved
 from mitocode.cli.errors import MitoCodeCliConfigError
 from mitocode.cli.question import CliQuestionAsker
@@ -150,6 +152,15 @@ otherwise the prompt would carry two ``## Skills`` headings, one authored and
 one bolted on.
 """
 
+_PROMPT_PLACEHOLDER_RE = re.compile(r"\{workspace\}|\{skills\}")
+"""The placeholders :func:`build_system_prompt` fills, in one pass.
+
+An alternation rather than two sequential ``str.replace`` calls: a match is
+replaced by its value and the replacement is never scanned again, so a
+workspace path containing ``{skills}`` or a skill description containing
+``{workspace}`` survives the builder untouched.
+"""
+
 SKILLS_EMPTY_CATALOGUE = "(The catalogue is empty.)"
 """What an empty skill catalogue renders into a persona's ``{skills}`` slot.
 
@@ -159,27 +170,68 @@ bug, and the sentence keeps the persona's own "ignore this section" rule
 applicable.
 """
 
+#: Characters that must never reach a prompt section from untrusted data.
+#: A newline in a server name or tool name would forge list items, and the
+#: remaining C0/C1 range has no business in an instruction document.
+_PROMPT_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
+
+#: Ceilings for untrusted strings rendered into prompt sections.  Server and
+#: tool names are identifiers, errors are diagnostics: anything longer is not
+#: information the model can act on, only surface it can drown in.
+_MAX_PROMPT_NAME = 120
+_MAX_PROMPT_ERROR = 200
+_MAX_PROMPT_REASON = 300
+
+
+def _sanitize_prompt_value(value: Any, limit: int) -> str:
+    """Make one untrusted value safe to render into a prompt section.
+
+    Server names come from ``mcp.json`` -- repository content -- and tool
+    names and failure text come from the server itself, so none of them may
+    carry control characters, newlines that forge list items, or unbounded
+    length.  The name is only ever an identifier and the error only ever a
+    diagnostic: both are flattened to one line and cut at a fixed ceiling,
+    with the cut stated rather than silent.
+
+    Args:
+        value: The untrusted value.  Anything is accepted; non-strings are
+            rendered with ``str()`` first.
+        limit: The character ceiling for the returned text.
+
+    Returns:
+        The flattened, control-character-free value within *limit*, or
+        ``(empty)`` when nothing usable remains.
+    """
+    text = _PROMPT_CONTROL_CHARS.sub(" ", str(value))
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = f"{text[:limit]}... (+{len(text) - limit} characters)"
+    return text or "(empty)"
+
+
 TOOLS_PROMPT_SECTION = """
 
 ## Registered Tools
 
-Only these tool names exist in this run; the full argument schemas arrive
-with each request, and calling any other name is refused. MCP tools carry
-the `mcp__<server>__<tool>` prefix:
+Snapshot of the tool names registered when this run started. `/mcp refresh`
+may add or remove names afterwards, and the schemas attached to each request
+are the current authority when they disagree with this list. Calling a name
+that is not registered is refused. MCP tools carry the
+`mcp__<server>__<tool>` prefix:
 
 {tools}
 """
 """Appended to the system prompt when at least one tool was registered, with
-the comma-separated sorted names in the ``{tools}`` slot."""
+the sanitized comma-separated sorted names in the ``{tools}`` slot."""
 
 MCP_PROMPT_SECTION = """
 
 ## MCP Servers
 
-Configured MCP servers and their state at startup. A failed server
-registered no tools, so none of its tools can be called; mention the
-failure to the user when it blocks a task. Live status is visible through
-the /mcp command:
+Snapshot of the configured MCP servers and their state at startup. A failed
+server registered no tools, so none of its tools can be called until a
+`/mcp refresh` recovers it; mention the failure to the user when it blocks
+a task. Live status is visible through the /mcp command:
 
 {servers}
 """
@@ -540,6 +592,21 @@ class Bootstrapped:  # pylint: disable=too-many-instance-attributes
     restore_error: str = ""
 
 
+def _render_skills_catalogue(skills: Sequence[Skill]) -> str:
+    """Render the ``- name: description`` lines for one skill catalogue.
+
+    Args:
+        skills: The discovered skills, in catalogue order.
+
+    Returns:
+        One line per skill, whitespace-collapsed; empty when *skills* is
+        empty.
+    """
+    return "\n".join(
+        f"- {skill.name}: {' '.join(skill.description.split())}" for skill in skills
+    )
+
+
 def build_system_prompt(
     workspace: Path,
     skills: Sequence[Skill] = (),
@@ -588,38 +655,60 @@ def build_system_prompt(
             own statement.  Empty — the default — adds nothing.
 
     Returns:
-        The persona (its ``{workspace}`` placeholder filled in and its
+        The persona (its ``{workspace}`` and ``{skills}`` placeholders filled
+        in one pass so inserted values are never re-scanned, and its
         ``User-Involved`` line set to *user_involved*) followed by the
         registered-tools, MCP-servers and agent-template sections, each
         present only when its input is non-empty.  A persona ``{skills}`` slot
         is filled in place instead of appending
-        :data:`SKILLS_PROMPT_SECTION`.
+        :data:`SKILLS_PROMPT_SECTION`.  ``{id}`` is left for per-session
+        substitution, which protects the inserted workspace path.
     """
     resolved = Path(workspace).resolve()
-    prompt = _default_persona(persona, resolved)
+    raw_persona = _default_persona(persona)
     explicit = (
         normalize_user_involved(user_involved) if user_involved is not None else None
     )
-    level = explicit or find_user_involved(prompt) or DEFAULT_USER_INVOLVED
-    prompt = with_user_involved(prompt, level)
-    catalogue = ""
-    if skills:
-        # One line per skill, whatever a Skill value built outside the parser
-        # carries: a description with newlines would otherwise turn the
-        # catalogue into uncontrolled multi-line prompt text.
-        catalogue = "\n".join(
-            f"- {skill.name}: {' '.join(skill.description.split())}" for skill in skills
-        )
-    if SKILLS_PLACEHOLDER in prompt:
-        # The persona asked for the catalogue in place; fill the slot whether
-        # or not anything was discovered, and never also append the section.
-        prompt = prompt.replace(SKILLS_PLACEHOLDER, catalogue or SKILLS_EMPTY_CATALOGUE)
-    elif catalogue:
+    level = explicit or find_user_involved(raw_persona) or DEFAULT_USER_INVOLVED
+    raw_persona = with_user_involved(raw_persona, level)
+    catalogue = _render_skills_catalogue(skills)
+    skills_value = catalogue or SKILLS_EMPTY_CATALOGUE
+    # One pass over the authored persona: replacements are never re-scanned,
+    # so a workspace path or skill description carrying a literal placeholder
+    # cannot be rewritten by a later stage of this builder.  ``{id}`` is
+    # deliberately left: only a session knows its own id, and the session
+    # protects the inserted workspace path when it substitutes.
+    prompt = _PROMPT_PLACEHOLDER_RE.sub(
+        lambda match: (
+            str(resolved) if match.group() == "{workspace}" else skills_value
+        ),
+        raw_persona,
+    )
+    for value in (str(resolved), skills_value):
+        if AGENT_ID_PLACEHOLDER in value:
+            # Say it out loud instead of letting the session silently rewrite
+            # a placeholder that arrived inside inserted data.  The workspace
+            # path itself is protected there; a catalogue line is not.
+            loguru_logger.warning(
+                "Rendered prompt data contains the literal {}; the "
+                "per-session id substitution may rewrite it",
+                AGENT_ID_PLACEHOLDER,
+            )
+            break
+    if SKILLS_PLACEHOLDER not in raw_persona and catalogue:
+        # A persona without the slot keeps the historical appended-section
+        # shape; one with the slot was already filled by the single pass.
         prompt += SKILLS_PROMPT_SECTION.format(skills=catalogue)
     if tools:
-        prompt += TOOLS_PROMPT_SECTION.format(tools=", ".join(sorted(tools)))
+        prompt += TOOLS_PROMPT_SECTION.format(
+            tools=", ".join(
+                _sanitize_prompt_value(name, _MAX_PROMPT_NAME) for name in sorted(tools)
+            )
+        )
     if mcp_unavailable:
-        prompt += MCP_UNAVAILABLE_PROMPT_SECTION.format(error=mcp_unavailable)
+        prompt += MCP_UNAVAILABLE_PROMPT_SECTION.format(
+            error=_sanitize_prompt_value(mcp_unavailable, _MAX_PROMPT_REASON)
+        )
     elif mcp_status:
         prompt += MCP_PROMPT_SECTION.format(servers=_mcp_catalogue(mcp_status))
     if templates:
@@ -649,8 +738,18 @@ def _mcp_catalogue(statuses: Mapping[str, Any]) -> str:
     """
     lines: List[str] = []
     for name, status in statuses.items():
+        # Server names are repository content (mcp.json) and error text comes
+        # from the server: both are flattened and bounded before they reach
+        # the prompt, so a newline cannot forge list items and a diagnosis
+        # cannot drown the section.
+        safe_name = _sanitize_prompt_value(name, _MAX_PROMPT_NAME)
         state = str(_status_field(status, "state", "") or "")
-        error = " ".join(str(_status_field(status, "error", "") or "").split())
+        raw_error = str(_status_field(status, "error", "") or "")
+        error = (
+            _sanitize_prompt_value(raw_error, _MAX_PROMPT_ERROR)
+            if raw_error.strip()
+            else ""
+        )
         count = _status_field(status, "tool_count", 0)
         try:
             count = int(count)
@@ -712,17 +811,18 @@ def _persona_template(
     return manager.find(GENERAL_TEMPLATE_NAME, sources=("builtin", "global"))
 
 
-def _default_persona(persona: Optional[AgentTemplate], workspace: Path) -> str:
-    """Return the persona *persona* renders for *workspace*.
+def _default_persona(persona: Optional[AgentTemplate]) -> str:
+    """Return the persona *persona* declares, with placeholders still raw.
 
     Args:
         persona: The template supplying the persona, or ``None``.
-        workspace: Resolved workspace root substituted into ``{workspace}``.
 
     Returns:
-        The persona, normalised to end with exactly one newline so the prompt is
-        byte-identical to the constant it replaced.  :data:`MINIMAL_PROMPT` when
-        no persona was supplied or the template has no usable system block.
+        The persona's authored system-block text, normalised to end with
+        exactly one newline.  :data:`MINIMAL_PROMPT` when no persona was
+        supplied or the template has no usable system block.  Placeholders
+        stay untouched: :func:`build_system_prompt` substitutes them in one
+        pass so inserted values are never re-scanned.
     """
     if persona is None:
         loguru_logger.warning(
@@ -733,7 +833,7 @@ def _default_persona(persona: Optional[AgentTemplate], workspace: Path) -> str:
         )
         return MINIMAL_PROMPT + "\n"
 
-    rendered = persona.system_message(workspace)
+    rendered = persona.system_message()
     if rendered.strip():
         return rendered.rstrip("\n") + "\n"
 
@@ -946,6 +1046,13 @@ async def bootstrap(
             # template's {workspace} text verbatim, while every path tool
             # resolves against an absolute root.
             workspace=Path(resolution.workspace.path).resolve(),
+            # The same catalogue the built prompt carries, so a child seeded
+            # from a template persona fills its {skills} slot identically
+            # instead of inheriting a dangling placeholder.
+            skills_catalogue=(
+                _render_skills_catalogue(skills_manager.list_skills())
+                or SKILLS_EMPTY_CATALOGUE
+            ),
         )
         tool_context.attach_orchestrator(orchestrator)
 
