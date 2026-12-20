@@ -34,7 +34,12 @@ is inert because ``__import__`` is not a registered tool and nothing in this
 module ever resolves a name any other way — no ``getattr``, no ``eval``, no
 ``globals()``.  A second, name-based allowlist here would create a second
 source of truth that could drift from the registry, so there is none: a name
-is dispatchable exactly when the registry has it.
+is dispatchable exactly when the registry has it.  The one deliberate
+exception is :data:`_BACKGROUND_MANAGEMENT_TOOLS`, a lifecycle rule rather
+than a security one: ``Background`` and ``BackgroundResult`` are refused as
+detach targets before the registry is consulted, because a background task
+whose job is to launch another background task is the unbounded nesting the
+one-layer rule exists to prevent.
 
 **Every failure is prose, and nothing is dispatched when validation
 fails.**  A malformed call, an unknown tool, a missing argument, a bad
@@ -99,6 +104,17 @@ logger = loguru_logger.bind(name=__name__)
 #: a *falsy* timeout, and a value that arrives at ``launch`` unbounded is a
 #: promise this module already had one chance to bound and did not take.
 MAX_TIMEOUT_MS = 3_600_000
+
+#: The tools Background refuses to detach, by name.
+#:
+#: Detaching ``Background`` would mean a background task whose whole job is
+#: to launch another background task -- the nesting the one-layer rule
+#: exists to prevent -- and detaching ``BackgroundResult`` would hide a
+#: collect behind a handle nobody waits on when the System Event already
+#: delivers results.  This is a lifecycle policy about two known names, not
+#: a second security allowlist: dispatch still resolves every other name
+#: through the registry alone.
+_BACKGROUND_MANAGEMENT_TOOLS = frozenset({"Background", "BackgroundResult"})
 
 #: Longest fragment of an untrusted name echoed back in an error message.
 #: ``parsed.tool_name`` is model-authored and unbounded, and a 50 000
@@ -280,6 +296,9 @@ async def background(call: str, timeout: int) -> str:
     the tool registry with one exact lookup, and bound by
     :func:`~mitocode.core.tool.builtin.call_dsl.bind_arguments` before
     anything is dispatched, so a refused call has no side effects at all.
+    Detaching :func:`background` or :func:`background_result` themselves is
+    refused: the management tools run only in the foreground, which keeps
+    backgrounding to exactly one layer.
 
     Args:
         call: One tool call in the mini-DSL, e.g. ``Bash("ls -la")``.  The
@@ -303,6 +322,15 @@ async def background(call: str, timeout: int) -> str:
 
     try:
         parsed = parse_call(call)
+        if parsed.tool_name in _BACKGROUND_MANAGEMENT_TOOLS:
+            return (
+                f"Error: Background cannot detach '{_clip(parsed.tool_name)}': "
+                "the background management tools run only in the foreground, "
+                "so nesting one Background inside another is refused and "
+                "nothing was dispatched. Detach the real work tool directly, "
+                'e.g. Background(Bash("python -m pytest test/")), or call '
+                f"{_clip(parsed.tool_name)} in the foreground."
+            )
         spec = manager.get_spec(parsed.tool_name)
         if spec is None:
             return (
