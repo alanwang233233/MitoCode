@@ -42,6 +42,7 @@ from mitocode.core.agent.template import (
     builtin_templates_dir,
 )
 from mitocode.core.config.manager import ConfigManager, default_global_dir
+from mitocode.core.mcp.mcp_manager import McpServerStatus
 from mitocode.core.skills.skill import Skill, SkillRoot
 from mitocode.core.tool.tool_manager import ToolManager
 from mitocode.core.workspace.workspace import Workspace
@@ -365,6 +366,83 @@ def test_build_system_prompt_without_a_slot_still_appends_the_skills_section(tmp
     assert prompt.count("## Skills") == 1
     assert "- alpha: Do alpha things." in prompt
     assert "{skills}" not in prompt
+
+
+# --- registered tools and MCP servers ---------------------------------------
+
+
+def test_build_system_prompt_lists_the_registered_tools(tmp_path):
+    """The model must know which names exist before it calls any of them."""
+    prompt = build_system_prompt(
+        tmp_path, tools=("Grep", "Read", "mcp__docs__search")
+    )
+
+    assert "## Registered Tools" in prompt
+    assert "Read" in prompt
+    assert "Grep" in prompt
+    assert "mcp__docs__search" in prompt
+
+
+def test_build_system_prompt_without_tools_adds_no_tools_section(tmp_path):
+    """No registry, no section: the prompt stays the persona plus extras."""
+    prompt = build_system_prompt(tmp_path)
+
+    assert "## Registered Tools" not in prompt
+
+
+def test_build_system_prompt_lists_mcp_servers_with_their_state(tmp_path):
+    """Every configured server appears, including the broken ones."""
+    prompt = build_system_prompt(
+        tmp_path,
+        mcp_status={
+            "docs": McpServerStatus(state="connected", error="", tool_count=2),
+            "github-copilot": McpServerStatus(
+                state="failed",
+                error="RuntimeError:\nClient  failed to connect",
+                tool_count=0,
+            ),
+            "legacy": McpServerStatus(state="disabled", error="", tool_count=0),
+        },
+    )
+
+    assert "## MCP Servers" in prompt
+    assert "- docs: connected, 2 tool(s) registered" in prompt
+    assert "- github-copilot: failed, no tools registered" in prompt
+    assert "RuntimeError: Client failed to connect" in prompt, (
+        "the failure reason must reach the prompt, collapsed to one line"
+    )
+    assert "- legacy: disabled in configuration" in prompt
+
+
+def test_build_system_prompt_reports_mcp_unavailability(tmp_path):
+    """A wiring failure is stated, not silently absorbed into silence."""
+    prompt = build_system_prompt(tmp_path, mcp_unavailable="config file is invalid")
+
+    assert "## MCP Servers" in prompt
+    assert "MCP is unavailable" in prompt
+    assert "config file is invalid" in prompt
+
+
+def test_build_system_prompt_without_mcp_adds_no_mcp_section(tmp_path):
+    """MCP that was simply not configured stays out of the prompt."""
+    prompt = build_system_prompt(tmp_path)
+
+    assert "## MCP Servers" not in prompt
+
+
+def test_build_system_prompt_section_order(tmp_path):
+    """Persona, then tools, then MCP, then the template catalogue."""
+    prompt = build_system_prompt(
+        tmp_path,
+        tools=("Read",),
+        mcp_status={"docs": McpServerStatus("connected", "", 1)},
+        templates=(_general(),),
+    )
+
+    tools_at = prompt.index("## Registered Tools")
+    mcp_at = prompt.index("## MCP Servers")
+    templates_at = prompt.index("## Agent Templates")
+    assert tools_at < mcp_at < templates_at
 
 
 def test_build_system_prompt_with_templates_appends_the_catalogue(tmp_path):
@@ -746,6 +824,38 @@ async def test_mcp_starts_before_session_and_model_is_union(tmp_path, monkeypatc
     assert result.mcp_error == ""
     assert result.provider_config.model == "my-model"
     assert result.provider.settings["api_key"] == "k"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_puts_the_registry_and_mcp_state_into_the_prompt(
+    tmp_path, monkeypatch
+):
+    """The startup prompt lists the live registry and each configured server."""
+    ORDERS.clear()
+
+    class _ConfiguredFakeMcp(_FakeMcp):
+        """The shared fake plus the status snapshot a configured server yields."""
+
+        def status(self):
+            return {
+                "s": McpServerStatus(
+                    state="failed", error="RuntimeError: gone", tool_count=0
+                )
+            }
+
+    _patch(monkeypatch, mcp=_ConfiguredFakeMcp)
+    _write_mcp(tmp_path, '{"mcpServers":{"s":{"command":"echo"}}}')
+    ui = _ui()
+
+    result = await bootstrap(_provider_args(tmp_path), ui, CliApprover(ui))
+
+    prompt = result.orchestrator.kw["system_prompt"]
+    assert "## Registered Tools" in prompt
+    # AskUserQuestion appears nowhere in the persona's own tool table, so its
+    # presence proves the registry catalogue was rendered, not persona prose.
+    assert "AskUserQuestion" in prompt
+    assert "## MCP Servers" in prompt
+    assert "- s: failed, no tools registered: RuntimeError: gone" in prompt
     assert result.provider.settings["timeout"] == 60.0
     assert isinstance(result, Bootstrapped)
 

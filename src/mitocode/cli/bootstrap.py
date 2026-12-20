@@ -28,6 +28,7 @@ from typing import (
     Awaitable,
     Callable,
     List,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -73,7 +74,7 @@ from mitocode.core.exception.mitocode_exception import (
     MitoCodeWorkspaceTooOldError,
 )
 from mitocode.core.mcp.mcp_config import McpServerConfig
-from mitocode.core.mcp.mcp_manager import McpManager
+from mitocode.core.mcp.mcp_manager import McpManager, McpServerStatus
 from mitocode.core.skills.skill import Skill, SkillRoot
 from mitocode.core.skills.skills_manager import SkillsManager
 from mitocode.core.tool.builtin import ToolContext, register_builtin_tools
@@ -157,6 +158,43 @@ nothing was discovered: leaving ``{skills}`` visible would read as a wiring
 bug, and the sentence keeps the persona's own "ignore this section" rule
 applicable.
 """
+
+TOOLS_PROMPT_SECTION = """
+
+## Registered Tools
+
+Only these tool names exist in this run; the full argument schemas arrive
+with each request, and calling any other name is refused. MCP tools carry
+the `mcp__<server>__<tool>` prefix:
+
+{tools}
+"""
+"""Appended to the system prompt when at least one tool was registered, with
+the comma-separated sorted names in the ``{tools}`` slot."""
+
+MCP_PROMPT_SECTION = """
+
+## MCP Servers
+
+Configured MCP servers and their state at startup. A failed server
+registered no tools, so none of its tools can be called; mention the
+failure to the user when it blocks a task. Live status is visible through
+the /mcp command:
+
+{servers}
+"""
+"""Appended when at least one server was configured, with one line per
+server in the ``{servers}`` slot.  This is what lets the model tell "not
+configured" (no section) from "configured but broken" (a failed line)."""
+
+MCP_UNAVAILABLE_PROMPT_SECTION = """
+
+## MCP Servers
+
+MCP is unavailable in this run, so no MCP tools exist. Reason: {error}
+"""
+"""Appended when MCP could not even be started, so the model knows the
+absence of MCP tools is a failure rather than a choice."""
 
 TEMPLATES_PROMPT_SECTION = """
 
@@ -508,6 +546,9 @@ def build_system_prompt(
     templates: Sequence[AgentTemplate] = (),
     persona: Optional[AgentTemplate] = None,
     user_involved: Optional[str] = None,
+    tools: Sequence[str] = (),
+    mcp_status: Optional[Mapping[str, McpServerStatus]] = None,
+    mcp_unavailable: str = "",
 ) -> str:
     """Render the default system prompt for one workspace.
 
@@ -522,8 +563,9 @@ def build_system_prompt(
         workspace: Workspace root. It is resolved first so the model always
             receives an absolute path, whatever the user typed.
         skills: The discovered skill catalogue.  Empty — the default — leaves
-            the prompt without a skills section; a non-empty catalogue appends
-            the section naming each one.
+            the prompt without a skills section; a non-empty catalogue fills a
+            persona ``{skills}`` slot in place, or is appended when the persona
+            declares none.
         templates: The discovered template catalogue, listed for the model so it
             knows which names the ``Agent`` tool accepts.
         persona: The template whose first block is the default persona, or
@@ -534,12 +576,23 @@ def build_system_prompt(
             the prompt.  ``None`` keeps a valid level already present in the
             persona and otherwise defaults to :data:`DEFAULT_USER_INVOLVED`.
             The ``/involved`` command keeps the live prompt's line in sync.
+        tools: Every registered tool name, listed so the model calls only
+            names that exist.  Empty — the default — adds no section.
+        mcp_status: One :class:`~mitocode.core.mcp.mcp_manager.McpServerStatus`
+            per configured server, listed with its state and its failure
+            reason.  ``None`` — the default — adds no section, which is how
+            "not configured" stays distinguishable from "configured but
+            broken".
+        mcp_unavailable: Why MCP could not be started at all, rendered as its
+            own statement.  Empty — the default — adds nothing.
 
     Returns:
         The persona (its ``{workspace}`` placeholder filled in and its
-        ``User-Involved`` line set to *user_involved*) followed by
-        :data:`SKILLS_PROMPT_SECTION` when *skills* is non-empty and
-        :data:`TEMPLATES_PROMPT_SECTION` when *templates* is non-empty.
+        ``User-Involved`` line set to *user_involved*) followed by the
+        registered-tools, MCP-servers and agent-template sections, each
+        present only when its input is non-empty.  A persona ``{skills}`` slot
+        is filled in place instead of appending
+        :data:`SKILLS_PROMPT_SECTION`.
     """
     resolved = Path(workspace).resolve()
     prompt = _default_persona(persona, resolved)
@@ -564,6 +617,12 @@ def build_system_prompt(
         )
     elif catalogue:
         prompt += SKILLS_PROMPT_SECTION.format(skills=catalogue)
+    if tools:
+        prompt += TOOLS_PROMPT_SECTION.format(tools=", ".join(sorted(tools)))
+    if mcp_unavailable:
+        prompt += MCP_UNAVAILABLE_PROMPT_SECTION.format(error=mcp_unavailable)
+    elif mcp_status:
+        prompt += MCP_PROMPT_SECTION.format(servers=_mcp_catalogue(mcp_status))
     if templates:
         catalogue = "\n".join(
             f"- {template.name}: {' '.join(template.description.split())}"
@@ -571,6 +630,41 @@ def build_system_prompt(
         )
         prompt += TEMPLATES_PROMPT_SECTION.format(templates=catalogue)
     return prompt
+
+
+def _mcp_catalogue(statuses: Mapping[str, McpServerStatus]) -> str:
+    """Render one line per configured server, failures included.
+
+    Args:
+        statuses: The manager's snapshot, keyed by server name.
+
+    Returns:
+        One ``- name: state ...`` line per server, in snapshot order.  The
+        connected state carries its tool count, a failed or disconnected one
+        carries its collapsed error text, and a disabled one says so plainly.
+        Every field is read defensively (``getattr``) so a status built as a
+        plain dict by another layer still renders.
+    """
+    lines: List[str] = []
+    for name, status in statuses.items():
+        state = str(getattr(status, "state", "") or "")
+        error = " ".join(str(getattr(status, "error", "") or "").split())
+        count = getattr(status, "tool_count", 0)
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            count = 0
+        reason = f": {error}" if error else ""
+        if state == "connected":
+            lines.append(f"- {name}: connected, {count} tool(s) registered")
+        elif state == "failed":
+            lines.append(f"- {name}: failed, no tools registered{reason}")
+        elif state == "disabled":
+            lines.append(f"- {name}: disabled in configuration")
+        else:
+            # ``disconnected`` today, and any state a future build adds.
+            lines.append(f"- {name}: {state}, no tools registered{reason}")
+    return "\n".join(lines)
 
 
 def _persona_template(
@@ -810,6 +904,13 @@ async def bootstrap(
                 # copy, and a repository must not be able to rewrite the rules
                 # the root agent runs under.
                 persona=_persona_template(template_manager),
+                # The registry snapshot is taken after every built-in and MCP
+                # tool has landed (MCP started earlier in this function), so
+                # the prompt names exactly what this run can call -- including
+                # the servers that failed and why.
+                tools=sorted(tool_manager.tools_map()),
+                mcp_status=None if mcp_manager is None else mcp_manager.status(),
+                mcp_unavailable=mcp_error if mcp_manager is None else "",
             ),
             # resolve_provider_config validated the key as non-blank, so the
             # orchestrator can scrub the literal secret out of every provider
@@ -1023,9 +1124,14 @@ __all__ = [
     "GENERAL_TEMPLATE_NAME",
     "MINIMAL_PROMPT",
     "SKILLS_DIR_NAME",
+    "SKILLS_PLACEHOLDER",
+    "SKILLS_EMPTY_CATALOGUE",
     "SKILLS_PROMPT_SECTION",
     "TEMPLATES_DIR_NAME",
     "TEMPLATES_PROMPT_SECTION",
+    "TOOLS_PROMPT_SECTION",
+    "MCP_PROMPT_SECTION",
+    "MCP_UNAVAILABLE_PROMPT_SECTION",
     "Bootstrapped",
     "WorkspaceResolution",
     "bootstrap",
