@@ -17,6 +17,7 @@ from mitocode.core.tool.builtin.background_tools import (
 )
 from mitocode.core.tool.builtin.context import ToolContext, current
 from mitocode.core.tool.builtin.errors import MitoCodeBuiltinToolError
+from mitocode.core.tool.builtin.register import _resolve_string_annotations
 from mitocode.core.tool.tool_manager import ToolManager
 
 
@@ -143,6 +144,39 @@ def test_background_rejects_an_unknown_tool(manager):
 
 def test_background_rejects_a_malformed_call(manager):
     assert _call(background("not a call", 5000)).startswith("Error:")
+
+
+def test_background_refuses_detaching_background(manager):
+    """One layer only: Background itself may never run in the background."""
+    # Registered, as it is at runtime: the refusal fires before the registry
+    # is consulted, so registering keeps the path identical to production.
+    _resolve_string_annotations(background)
+    manager.register(background, name="Background")
+    out = _call(background('Background("Echo(\\"hi\\")")', 5000))
+    assert out.startswith("Error:"), f"nesting must be refused, got {out!r}"
+    assert "Detach the real work tool" in out
+    assert "in the foreground" in out
+    assert "bg_" not in out, f"a refused call must not issue a handle: {out!r}"
+    assert not current().background.has_active_tasks()
+
+
+def test_background_refuses_detaching_background_result(manager):
+    """BackgroundResult is management too: detaching a collect is refused."""
+    _resolve_string_annotations(background_result)
+    manager.register(background_result, name="BackgroundResult")
+    out = _call(background('BackgroundResult("bg_1")', 5000))
+    assert out.startswith("Error:"), f"nesting must be refused, got {out!r}"
+    assert "BackgroundResult" in out
+    assert "handle:" not in out, f"a refused call must not issue a handle: {out!r}"
+    assert not current().background.has_active_tasks()
+
+
+def test_background_refusal_names_the_one_allowed_shape(manager):
+    """The refusal points at the legal form: Background wrapping real work."""
+    _resolve_string_annotations(background)
+    manager.register(background, name="Background")
+    out = _call(background('Background("Background(\\"Echo(1)\\")")', 5000))
+    assert "Bash" in out or "directly" in out.lower()
 
 
 def test_background_reports_missing_arguments(manager):

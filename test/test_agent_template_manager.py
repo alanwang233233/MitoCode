@@ -323,3 +323,37 @@ def test_a_second_discovery_replaces_the_catalogue_and_the_issues(tmp_path):
 
     assert [template.name for template in manager.list_templates()] == ["broken"]
     assert manager.issues() == ()
+
+
+# --- the packaged persona ---------------------------------------------------
+
+
+def _packaged_general():
+    """Parse the ``general`` template exactly as discovery would."""
+    from mitocode.core.agent.template.template_json import parse_template_json
+    from mitocode.core.agent.template.template import builtin_templates_dir
+
+    entry = builtin_templates_dir() / "general"
+    document = parse_template_json((entry / "template.json").read_text("utf-8"))
+    return document
+
+
+def test_the_packaged_persona_carries_the_new_mitocode_template():
+    """The shipped general template is the full persona, not a one-liner."""
+    document = _packaged_general()
+
+    message = str(document.session_autoload[0]["message"])
+    assert message.startswith("# MitoCode"), "the persona keeps its authored heading"
+    assert "## 1. Basic Principles" in message
+    assert "## 9. Before you finish" in message
+    assert "## Skills" in message, "the persona carries its own skills section"
+
+
+def test_the_packaged_persona_declares_its_placeholders():
+    """{workspace}, {id} and {skills} are the only slots the wiring fills."""
+    document = _packaged_general()
+
+    message = str(document.session_autoload[0]["message"])
+    assert "{workspace}" in message
+    assert "{id}" in message
+    assert "{skills}" in message

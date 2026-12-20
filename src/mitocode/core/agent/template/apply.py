@@ -32,6 +32,7 @@ transcript is history the agent did live through, not a seed.
 """
 
 from pathlib import Path
+import re
 from typing import Any, List, Mapping, Optional
 
 from mitocode.core.agent.agent_session import (
@@ -40,13 +41,20 @@ from mitocode.core.agent.agent_session import (
     _ToolCallMessageBlock,
     _ToolResultMessageBlock,
 )
-from mitocode.core.agent.template.template import AgentTemplate, render_text
+from mitocode.core.agent.template.template import AgentTemplate
+
+#: Every placeholder a template's text blocks may carry, substituted in one
+#: pass: a match is replaced by its value and the replacement is never
+#: scanned again, so a workspace path containing ``{id}`` or a catalogue line
+#: containing ``{workspace}`` survives the replay untouched.
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r"\{workspace\}|\{skills\}|\{id\}")
 
 
 def apply_template(
     session: AgentSession,
     template: AgentTemplate,
     workspace: Optional[Path] = None,
+    skills_catalogue: Optional[str] = None,
 ) -> None:
     """Seed *session* with *template*'s blocks.
 
@@ -59,12 +67,17 @@ def apply_template(
             result answers one.
         workspace: Substituted into ``{workspace}`` in text blocks.  ``None``
             leaves the placeholder visible rather than deleting it.
+        skills_catalogue: The rendered catalogue (or empty-catalogue note)
+            substituted into ``{skills}`` in text blocks.  ``None`` leaves
+            the slot visible: a caller with no catalogue has nothing to put
+            there, and silently deleting it would hide that.
 
     Returns:
         ``None``.  The session is modified in place.
     """
     blocks: List[Any] = [
-        _build_block(raw, workspace) for raw in template.session_autoload
+        _build_block(raw, workspace, session.agent_id, skills_catalogue)
+        for raw in template.session_autoload
     ]
     if not blocks:
         return
@@ -103,13 +116,23 @@ def _is_system_text(block: Any) -> bool:
     return isinstance(block, _PlainTextMessageBlock) and block.role == "system"
 
 
-def _build_block(raw: Mapping[str, Any], workspace: Optional[Path]) -> Any:
+def _build_block(
+    raw: Mapping[str, Any],
+    workspace: Optional[Path],
+    agent_id: int,
+    skills_catalogue: Optional[str],
+) -> Any:
     """Build one internal message block from a validated template block.
 
     Args:
         raw: A block as normalised by
             :func:`~mitocode.core.agent.template.template_json.parse_template_json`.
         workspace: Substituted into ``{workspace}`` in text blocks.
+        agent_id: The replaying session's id, substituted into ``{id}`` in
+            text blocks; negative when the session has none, which leaves the
+            placeholder visible.
+        skills_catalogue: Substituted into ``{skills}`` in text blocks;
+            ``None`` leaves the slot visible.
 
     Returns:
         The corresponding internal block, ready to append to
@@ -124,9 +147,10 @@ def _build_block(raw: Mapping[str, Any], workspace: Optional[Path]) -> Any:
     """
     kind = raw.get("kind")
     if kind == "text":
-        block = _PlainTextMessageBlock(
-            raw["role"], render_text(str(raw["message"]), workspace)
+        message = _render_template_text(
+            str(raw["message"]), workspace, agent_id, skills_catalogue
         )
+        block = _PlainTextMessageBlock(raw["role"], message)
         block.reasoning_content = str(raw.get("reasoning_content", ""))
         return block
     if kind == "tool_call":
@@ -141,3 +165,38 @@ def _build_block(raw: Mapping[str, Any], workspace: Optional[Path]) -> Any:
             raw["tool_call_id"], str(raw["content"]), bool(raw.get("success", True))
         )
     raise ValueError(f"unsupported template block kind: {kind!r}")
+
+
+def _render_template_text(
+    message: str,
+    workspace: Optional[Path],
+    agent_id: int,
+    skills_catalogue: Optional[str],
+) -> str:
+    """Fill a template text block's placeholders in one pass.
+
+    Args:
+        message: The block's authored text.
+        workspace: Value for ``{workspace}``, or ``None`` to leave it.
+        agent_id: Value for ``{id}``; negative leaves it.
+        skills_catalogue: Value for ``{skills}``, or ``None`` to leave it.
+
+    Returns:
+        *message* with each known placeholder replaced by its value where a
+        value exists.  One alternation pass, never sequential replaces: a
+        replacement is not rescanned, so a workspace path that literally
+        contains ``{id}`` or ``{skills}`` comes through unchanged, and only a
+        placeholder the author wrote is ever touched.
+    """
+    if not _TEMPLATE_PLACEHOLDER_RE.search(message):
+        return message
+
+    def _replace(match: "re.Match[str]") -> str:
+        slot = match.group()
+        if slot == "{workspace}":
+            return str(workspace) if workspace is not None else slot
+        if slot == "{skills}":
+            return skills_catalogue if skills_catalogue is not None else slot
+        return str(agent_id) if agent_id is not None and agent_id >= 0 else slot
+
+    return _TEMPLATE_PLACEHOLDER_RE.sub(_replace, message)

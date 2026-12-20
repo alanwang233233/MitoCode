@@ -295,7 +295,10 @@ _BUILTIN_TOOLS: Tuple[Tuple[str, Callable[..., Any], str, str, str, str], ...] =
         'is written in the mini-DSL as ToolName("argument") with literal '
         'arguments, e.g. Bash("python -m pytest test/") or '
         'Read("notes.md", offset=100): the tool name must match a '
-        "registered tool exactly. timeout is the ceiling in milliseconds "
+        "registered tool exactly. Background and BackgroundResult themselves "
+        "cannot be detached -- the management tools run only in the "
+        "foreground, so Background nesting is refused and at most one layer "
+        "exists. timeout is the ceiling in milliseconds "
         "the detached call is held to -- never a wait this call performs; "
         "state a concrete value such as 300000, since zero or less means "
         "the default ceiling and anything above one hour is clamped down "
