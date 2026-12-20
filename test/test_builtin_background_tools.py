@@ -148,14 +148,14 @@ def test_background_rejects_a_malformed_call(manager):
 
 def test_background_refuses_detaching_background(manager):
     """One layer only: Background itself may never run in the background."""
-    # Registered, as it is at runtime: without this the call dies as an
-    # unknown tool and proves nothing about the nesting rule. The annotation
-    # fixup is the same idempotent pass register_builtin_tools applies.
+    # Registered, as it is at runtime: the refusal fires before the registry
+    # is consulted, so registering keeps the path identical to production.
     _resolve_string_annotations(background)
     manager.register(background, name="Background")
     out = _call(background('Background("Echo(\\"hi\\")")', 5000))
     assert out.startswith("Error:"), f"nesting must be refused, got {out!r}"
-    assert "nesting" in out.lower() or "cannot" in out.lower()
+    assert "Detach the real work tool" in out
+    assert "in the foreground" in out
     assert "bg_" not in out, f"a refused call must not issue a handle: {out!r}"
     assert not current().background.has_active_tasks()
 

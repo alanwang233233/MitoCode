@@ -41,9 +41,10 @@ def render_agent_id(text: str, agent_id: Optional[int]) -> str:
 
     Returns:
         *text* with every ``{id}`` replaced by *agent_id* when the id is a
-        real one; *text* unchanged otherwise.  Every other brace sequence is
-        returned untouched -- a prompt is prose and code, not a format
-        string, so only this one named placeholder is ever substituted.
+        real one; *text* unchanged otherwise.  No other brace sequence is
+        replaced as a whole -- a longer sequence that merely contains the
+        placeholder text, such as ``{idx}``, stays as written, because a
+        prompt is prose and code, not a format string.
     """
     if agent_id is None or agent_id < 0 or AGENT_ID_PLACEHOLDER not in text:
         return text

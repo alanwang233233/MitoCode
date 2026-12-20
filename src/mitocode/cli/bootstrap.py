@@ -632,24 +632,27 @@ def build_system_prompt(
     return prompt
 
 
-def _mcp_catalogue(statuses: Mapping[str, McpServerStatus]) -> str:
+def _mcp_catalogue(statuses: Mapping[str, Any]) -> str:
     """Render one line per configured server, failures included.
 
     Args:
-        statuses: The manager's snapshot, keyed by server name.
+        statuses: The manager's snapshot, keyed by server name.  Every value
+            is read field-by-field, so both an
+            :class:`~mitocode.core.mcp.mcp_manager.McpServerStatus` and the
+            plain-dict shape some other layers hand around render identically.
 
     Returns:
         One ``- name: state ...`` line per server, in snapshot order.  The
         connected state carries its tool count, a failed or disconnected one
-        carries its collapsed error text, and a disabled one says so plainly.
-        Every field is read defensively (``getattr``) so a status built as a
-        plain dict by another layer still renders.
+        carries its collapsed error text and its real tool count (zero today,
+        because teardown unregisters before disconnecting), and a disabled one
+        says so plainly.
     """
     lines: List[str] = []
     for name, status in statuses.items():
-        state = str(getattr(status, "state", "") or "")
-        error = " ".join(str(getattr(status, "error", "") or "").split())
-        count = getattr(status, "tool_count", 0)
+        state = str(_status_field(status, "state", "") or "")
+        error = " ".join(str(_status_field(status, "error", "") or "").split())
+        count = _status_field(status, "tool_count", 0)
         try:
             count = int(count)
         except (TypeError, ValueError):
@@ -662,9 +665,32 @@ def _mcp_catalogue(statuses: Mapping[str, McpServerStatus]) -> str:
         elif state == "disabled":
             lines.append(f"- {name}: disabled in configuration")
         else:
-            # ``disconnected`` today, and any state a future build adds.
-            lines.append(f"- {name}: {state}, no tools registered{reason}")
+            # ``disconnected`` today, and any state a future build adds.  The
+            # count is rendered as the snapshot reports it rather than
+            # hardcoded to zero, so the prompt cannot outlive a future state
+            # that keeps tools registered while disconnected.
+            held = f", {count} tool(s) registered" if count else ", no tools registered"
+            lines.append(f"- {name}: {state}{held}{reason}")
     return "\n".join(lines)
+
+
+def _status_field(status: Any, field: str, default: Any) -> Any:
+    """Read one field from a status object or a plain-dict snapshot.
+
+    Args:
+        status: An ``McpServerStatus`` or a dict with the same keys.
+        field: The field name to read.
+        default: What to return when neither shape carries the field.
+
+    Returns:
+        The field's value, or *default* when absent.  ``None`` is normalised
+        to *default* so a half-filled dict renders like an honest snapshot.
+    """
+    if isinstance(status, dict):
+        value = status.get(field, default)
+    else:
+        value = getattr(status, field, default)
+    return default if value is None else value
 
 
 def _persona_template(

@@ -326,9 +326,9 @@ async def background(call: str, timeout: int) -> str:
             return (
                 f"Error: Background cannot detach '{_clip(parsed.tool_name)}': "
                 "the background management tools run only in the foreground, "
-                "so nesting one Background inside another is refused and "
-                "nothing was dispatched. Detach the real work tool directly, "
-                'e.g. Background(Bash("python -m pytest test/")), or call '
+                "so detaching one is refused and nothing was dispatched. "
+                "Detach the real work tool directly, e.g. "
+                'Background(Bash("python -m pytest test/")), or call '
                 f"{_clip(parsed.tool_name)} in the foreground."
             )
         spec = manager.get_spec(parsed.tool_name)

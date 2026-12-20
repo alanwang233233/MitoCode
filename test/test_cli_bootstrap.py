@@ -461,6 +461,16 @@ def test_build_system_prompt_renders_unknown_states_generically(tmp_path):
     assert "- s: disconnected, no tools registered" in prompt
 
 
+def test_build_system_prompt_accepts_plain_dict_mcp_statuses(tmp_path):
+    """The dict shape some layers hand around renders like the dataclass."""
+    prompt = build_system_prompt(
+        tmp_path,
+        mcp_status={"s": {"state": "connected", "error": "", "tool_count": 3}},
+    )
+
+    assert "- s: connected, 3 tool(s) registered" in prompt
+
+
 def test_build_system_prompt_fills_every_skills_slot(tmp_path):
     """A persona asking twice gets the catalogue twice, never a leftover."""
     persona = _general("A\n\n{skills}\n\nB\n\n{skills}\n")
@@ -713,7 +723,12 @@ async def test_bootstrap_discovers_workspace_skills_only(tmp_path, monkeypatch):
 async def test_bootstrap_without_any_skills_leaves_the_prompt_alone(
     tmp_path, monkeypatch
 ):
-    """With no skill installed anywhere, nothing is appended to the persona."""
+    """With no skill installed anywhere, the persona's slot holds the note.
+
+    Nothing about skills is appended beyond that: the appended-section shape
+    is reserved for personas that declare no slot.  (The registry section IS
+    appended by the startup wiring -- that is a different section.)
+    """
     ORDERS.clear()
     _patch(monkeypatch)
     ui = _ui()
@@ -874,6 +889,8 @@ async def test_mcp_starts_before_session_and_model_is_union(tmp_path, monkeypatc
     assert result.mcp_error == ""
     assert result.provider_config.model == "my-model"
     assert result.provider.settings["api_key"] == "k"
+    assert result.provider.settings["timeout"] == 60.0
+    assert isinstance(result, Bootstrapped)
 
 
 @pytest.mark.asyncio
@@ -906,8 +923,6 @@ async def test_bootstrap_puts_the_registry_and_mcp_state_into_the_prompt(
     assert "AskUserQuestion" in prompt
     assert "## MCP Servers" in prompt
     assert "- s: failed, no tools registered: RuntimeError: gone" in prompt
-    assert result.provider.settings["timeout"] == 60.0
-    assert isinstance(result, Bootstrapped)
 
 
 @pytest.mark.asyncio
