@@ -239,10 +239,11 @@ class AgentTemplateManager:
         )
 
     def _root_is_usable(self, root: TemplateRoot, issues: List[TemplateIssue]) -> bool:
-        """Return whether `root` can be scanned, recording a refusal as an issue.
+        """Return whether `root` is usable for scanning, recording refusals.
 
-        Symlinked, non-directory, and unreadable roots are refused; a missing
-        root is skipped without an issue.
+        Symlinked, non-directory roots and roots that cannot be inspected are
+        refused; a missing root is skipped without an issue. Directory-listing
+        failures are recorded later by `_scan_root`.
 
         Args:
             root: Root to check.

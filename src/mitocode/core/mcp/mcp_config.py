@@ -65,7 +65,8 @@ class McpServerConfig:  # pylint: disable=too-many-instance-attributes
     def parse(cls, name: str, raw: dict) -> "McpServerConfig":
         """Normalise one raw server entry into a validated configuration.
 
-        Unknown or irrelevant transport fields are accepted and carried as-is.
+        Unknown fields are ignored. Known fields are validated even when the
+        selected transport does not use them.
 
         Args:
             name: Unique server name, normally the key of the ``mcpServers``

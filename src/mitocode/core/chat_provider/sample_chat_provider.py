@@ -52,7 +52,8 @@ class _SampleChatProvider(ABC):
             default_messages: Initial OpenAI-format messages; defaults to one
                 system message.
             default_tools: Optional default tool definitions.
-            stream: Whether responses stream by default.
+            stream: Stored response-mode setting; `chat()` chooses streaming
+                through its own `stream` argument.
             settings: Provider-specific settings validated against
                 `get_settings_schema`.
 

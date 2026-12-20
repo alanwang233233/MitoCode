@@ -259,19 +259,20 @@ class McpManager:
     ) -> None:
         """Run *operation* once per server name concurrently, isolating failures.
 
-        Exceptions from individual servers are recorded against them. A
-        `CancelledError` is recorded and re-raised immediately; other
-        non-`Exception` `BaseException`s are deferred until every name has been
-        visited.
+        All operations settle before returned results are inspected. Exceptions
+        are recorded against their server. A `CancelledError` result is then
+        re-raised; otherwise the first non-`Exception` `BaseException` is
+        re-raised after every result has been visited.
 
         Args:
             names: Server names to run `operation` for, each visited once.
             operation: One server's work; its return value is discarded.
 
         Raises:
-            asyncio.CancelledError: If `operation` was cancelled for one server.
+            asyncio.CancelledError: If `operation` was cancelled for one server;
+                raised after the batch settles.
             BaseException: The first non-``Exception`` ``BaseException`` raised,
-                after every server has been visited.
+                after all results have been inspected.
         """
         results = await asyncio.gather(
             *(operation(name) for name in names),

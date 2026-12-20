@@ -373,8 +373,9 @@ async def spawn_agent(
             label and the whole string is the session description.
         prompt: Task sent to the new agent as its first user message.
         parent_id: Parent agent id. ``None`` uses the calling agent, or no
-            parent when there is no calling turn. An explicit parent must be
-            the caller or within its subtree, and the depth cap
+            parent when there is no calling turn. When a calling turn exists,
+            an explicit parent must be the caller or within its subtree; with
+            no calling turn, any existing parent is accepted. The depth cap
             (`ToolContext.max_sub_agent_depth`) applies.
         template: Optional template name. Its messages seed the new session's
             history; an unknown name is refused with the available names

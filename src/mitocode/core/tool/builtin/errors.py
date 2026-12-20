@@ -55,7 +55,9 @@ def safe_exception_message(exc: BaseException) -> str:
         ``__str__``. An empty message is returned as ``""``.
 
     Raises:
-        BaseException: Any ``BaseException`` raised by ``__str__`` propagates.
+        BaseException: Non-``Exception`` ``BaseException`` subclasses raised by
+            ``__str__`` (for example cancellation or exit signals) propagate;
+            ``Exception`` subclasses become the placeholder.
     """
     try:
         return str(exc)
